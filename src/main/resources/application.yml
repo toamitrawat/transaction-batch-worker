@@ -1,0 +1,62 @@
+spring:
+  application:
+    name: transaction-batch-worker
+  
+  datasource:
+    url: jdbc:oracle:thin:@localhost:1521/XEPDB1
+    username: amit
+    password: Welcome123
+    driver-class-name: oracle.jdbc.OracleDriver
+    hikari:
+      transaction-isolation: TRANSACTION_READ_COMMITTED
+      auto-commit: false
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+  
+  kafka:
+    bootstrap-servers: localhost:29092
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      properties:
+        spring.json.trusted.packages: "com.transaction.batch.worker.model"
+
+  # Spring Batch Configuration
+  batch:
+    job:
+      enabled: false  # Disable automatic job execution on startup
+    jdbc:
+      initialize-schema: never  # Tables already created, don't recreate on restart
+
+aws:
+  region: ap-south-1
+
+kafka:
+  topic:
+    partition: amit-transaction-partitions
+  consumer:
+    group-id: transaction-workers-1
+
+# CSV Processing Configuration
+csv:
+  delimiter: "#"           # CSV field delimiter (can be changed to comma, pipe, etc.)
+  skip-header: true        # Whether to skip the first row as header
+
+server:
+  port: 8085
+
+logging:
+  level:
+    com.transaction.batch.worker: DEBUG
+    org.springframework.kafka: INFO
+    org.springframework.batch: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+  file:
+    name: logs/transaction-batch-worker.log
