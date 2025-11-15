@@ -22,6 +22,14 @@ public class BatchJobService {
     private final ObjectMapper objectMapper = new ObjectMapper();
     
     // Lock to prevent simultaneous job launches that cause ORA-08177
+    // NOTE: This synchronized lock only works within a single JVM instance.
+    // In a multi-instance deployment, ORA-08177 errors can still occur when
+    // different instances try to launch jobs simultaneously.
+    // The READ_COMMITTED isolation level and unique job IDs minimize this risk,
+    // but for complete safety in high-concurrency scenarios, consider:
+    // 1. Database-level pessimistic locking (SELECT FOR UPDATE)
+    // 2. Distributed lock (Redis, Zookeeper, etc.)
+    // 3. Accept occasional retries (Kafka will redelivery on failure)
     private final Object jobLaunchLock = new Object();
 
     public void processPartitionWithBatch(PartitionData partitionData) {

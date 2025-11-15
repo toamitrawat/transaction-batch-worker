@@ -40,7 +40,7 @@ kafka:
   topic:
     partition: amit-transaction-partitions
   consumer:
-    group-id: transaction-workers-1
+    group-id: transaction-workers
 
 # CSV Processing Configuration
 csv:
