@@ -15,4 +15,21 @@ public class PartitionData implements Serializable {
     private long endByte;
     private int partitionNumber;
     private String jobExecutionId;
+
+    /**
+     * Validates that the byte range is sensible before an S3 range request is made.
+     *
+     * @throws IllegalArgumentException if startByte is negative or endByte <= startByte
+     */
+    public void validateByteRange() {
+        if (startByte < 0) {
+            throw new IllegalArgumentException(
+                String.format("Partition %d has invalid startByte=%d (must be >= 0)", partitionNumber, startByte));
+        }
+        if (endByte <= startByte) {
+            throw new IllegalArgumentException(
+                String.format("Partition %d has invalid byte range: startByte=%d >= endByte=%d",
+                    partitionNumber, startByte, endByte));
+        }
+    }
 }

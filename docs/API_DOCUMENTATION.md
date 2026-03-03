@@ -8,13 +8,12 @@
 
 **Location**: `com.transaction.batch.worker.service.PartitionConsumerService`
 
-#### Key Methods
+#### Main Listener
 
 ```java
 @KafkaListener(
     topics = "${kafka.topic.partition}",
-    groupId = "${kafka.consumer.group-id}",
-    concurrency = "3"  // Process up to 3 partitions in parallel
+    groupId = "${kafka.consumer.group-id}"
 )
 public void consumePartition(
     @Payload PartitionData partitionData,
@@ -25,182 +24,225 @@ public void consumePartition(
 ```
 
 **Functionality**:
-- Listens to Kafka topic with 3 concurrent consumers for parallel processing
-- Extracts partition metadata from Kafka message
-- Delegates processing to `BatchJobService` to launch Spring Batch job
-- Acknowledges message immediately after job launch (Option A strategy)
-- Enables parallel processing of multiple partitions simultaneously
-- Handles errors with comprehensive logging
+- Listens to `amit-transaction-partitions` with 3 concurrent consumers (configured in `KafkaConsumerConfig`)
+- Delegates processing to `BatchJobService`, which runs the batch job **synchronously** on the listener thread
+- ACKs the Kafka offset **only after** the job exits with `ExitStatus.COMPLETED`
+- On any exception, rethrows — `DefaultErrorHandler` in the container handles retries + DLT routing
 
-**Acknowledgment Strategy (Option A)**:
-- Messages acknowledged immediately after Spring Batch job is launched
-- Jobs run asynchronously after acknowledgment
-- Risk: If job fails later, message won't be automatically retried
-- Benefit: Maximum parallelism - Kafka doesn't wait for job completion
-- Monitor job status via Spring Batch metadata tables or logs
+**Acknowledgment Strategy**:
+- The listener thread is held until the entire batch job completes (30-minute `MAX_POLL_INTERVAL_MS` accommodates this)
+- Guarantees at-least-once delivery: no partition is silently lost even if the JVM crashes mid-job
+- Kafka redelivery on failure is bounded by `retry-attempts` (default 3) before the message is routed to DLT
+
+#### DLT Listener
+
+```java
+@KafkaListener(
+    topics = "${kafka.topic.partition}.DLT",
+    groupId = "${kafka.consumer.group-id}-dlt"
+)
+public void consumeDeadLetter(
+    @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+    @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+    @Header(KafkaHeaders.OFFSET) long offset,
+    @Payload(required = false) byte[] payload)
+```
+
+**Functionality**:
+- Monitors `amit-transaction-partitions.DLT` using a separate consumer group (`transaction-workers-1-dlt`)
+- Logs a `DEAD LETTER` error with topic, partition, offset, and payload size for every permanently failed message
+- Payload is `byte[]` because `DeadLetterPublishingRecoverer` writes raw bytes to the DLT
+
+---
 
 ### 2. BatchJobService
 
-**Purpose**: Service layer that launches and manages Spring Batch jobs for partition processing.
+**Purpose**: Launches and monitors Spring Batch jobs for partition processing.
 
 **Location**: `com.transaction.batch.worker.service.BatchJobService`
 
-#### Key Methods
+#### processPartitionWithBatch()
 
-##### processPartitionWithBatch()
 ```java
 public void processPartitionWithBatch(PartitionData partitionData)
 ```
 
 **Functionality**:
-- Converts PartitionData to JSON for job parameters
-- Creates unique job identifier: `jobExecutionId + "-partition-" + partitionNumber`
-- Builds job parameters with uniqueness guaranteed
-- Uses synchronized block to prevent ORA-08177 errors
-- Launches Spring Batch job asynchronously with 50ms delay between launches
-- Returns immediately after launch (non-blocking)
-- Throws exception if job launch fails
+- Converts `PartitionData` to JSON for Spring Batch job parameters
+- Computes a deterministic **idempotency key** using SHA-256 of `bucketName|key|startByte|endByte`
+- Runs the job synchronously via `syncJobLauncher` — blocks until the job reaches a terminal state
+- After `run()` returns, checks `ExitStatus`: throws `RuntimeException` if status is not `COMPLETED`
+- Catches `JobInstanceAlreadyCompleteException` and returns normally (enables safe Kafka redelivery ACK)
 
-**Concurrency Control**:
+**Idempotency Key**:
 ```java
-synchronized (jobLaunchLock) {
-    jobExecution = asyncJobLauncher.run(transactionProcessingJob, jobParameters);
-    Thread.sleep(50); // Ensure DB transaction completes
-}
+String raw = bucketName + "|" + key + "|" + startByte + "|" + endByte;
+// SHA-256 hex digest used as uniqueJobId job parameter
 ```
-- Prevents simultaneous INSERT operations on Spring Batch metadata tables
-- Allows jobs to run in parallel after successful launch
-- Minimal performance impact (50ms × 3 partitions = 150ms total delay)
+Deterministic key ensures Spring Batch recognises a redelivered Kafka message as an already-completed job instance and skips reprocessing.
 
 **Job Parameters**:
-- `partitionData`: JSON serialized partition metadata
-- `uniqueJobId`: Unique identifier (jobExecutionId + partition number)
-- `partitionNumber`: Partition identifier for logging
-- `bucketName`: S3 bucket name
-- `key`: S3 object key
-- `jobExecutionId`: Job correlation ID from master app
-- `timestamp`: Additional uniqueness factor
+- `partitionData` — JSON-serialized partition metadata
+- `uniqueJobId` — SHA-256 idempotency key
+- `partitionNumber` — partition identifier for logging
+- `bucketName` — S3 bucket name
+- `key` — S3 object key
+- `jobExecutionId` — job correlation ID from the master application
+
+---
 
 ### 3. Spring Batch Components
 
 #### S3CsvItemReader
 
-**Purpose**: Spring Batch ItemReader that streams CSV data from S3 using byte-range requests.
+**Purpose**: Spring Batch `ItemReader<String[]>` that streams CSV data from S3 using byte-range requests.
 
 **Location**: `com.transaction.batch.worker.batch.S3CsvItemReader`
 
 **Functionality**:
-- Downloads specific byte range from S3
-- Streams CSV parsing (memory efficient)
-- Skips header row if configured
-- Returns one CSV record (String[]) per read
+- Opens an S3 `GetObjectRequest` with `Range: bytes=startByte-endByte`
+- Parses the response stream with OpenCSV using the configured delimiter
+- Skips the first record if `csv.skip-header=true`
+- Returns one `String[]` per `read()` call; returns `null` at end-of-stream (signals step completion)
+- Closes the S3 stream in `close()` (called by Spring Batch after step completes or fails)
+
+**Configuration**:
+```yaml
+csv:
+  delimiter: "#"           # Change to "," for comma, "|" for pipe, etc.
+  skip-header: true        # Set to false to process all rows
+  expected-field-count: 8  # Validated in TransactionItemProcessor
+```
 
 #### TransactionItemProcessor
 
-**Purpose**: Spring Batch ItemProcessor that validates and transforms CSV records to Transaction objects.
+**Purpose**: Spring Batch `ItemProcessor<String[], Transaction>` that validates and transforms CSV records.
 
 **Location**: `com.transaction.batch.worker.batch.TransactionItemProcessor`
 
 **Functionality**:
-- Validates field count
-- Parses and validates date format (yyyy-MM-dd)
-- Converts amounts to BigDecimal
-- Throws exceptions for invalid records (triggers skip mechanism)
-
-**Data Validation**:
-- Date format: `yyyy-MM-dd`
-- Numeric fields: BigDecimal
-- Required fields: All 8 fields must be present
-- Field separator: Configurable via `csv.delimiter` (default: `#`)
-- Invalid records are skipped (up to skip limit of 100)
-
-### 4. Batch Job Statistics
-
-#### BatchJobStatsListener
-
-**Purpose**: Captures and persists comprehensive statistics for each Spring Batch job execution.
-
-**Location**: `com.transaction.batch.worker.batch.BatchJobStatsListener`
-
-**Functionality**:
-- Listens to job start and completion events
-- Collects metrics: read count, write count, skip count, duration
-- Persists statistics to `BATCH_JOB_STATS` table
-- Uses independent transaction (`@Transactional(propagation = REQUIRES_NEW)`)
-
-**Statistics Tracked**:
-- Job Execution ID
-- Job Instance ID  
-- Job Name
-- Status (COMPLETED, FAILED, etc.)
-- Start and End Time
-- Duration
-- Read Count (records processed)
-- Write Count (records inserted)
-- Skip Count (invalid records)
-- Exit Code and Message
-- Partition metadata (bucket, key, byte range)
-
-#### BatchJobStatsRepository
-
-**Purpose**: Database operations for job statistics persistence.
-
-**Location**: `com.transaction.batch.worker.repository.BatchJobStatsRepository`
-
-**Key Feature**: Uses `@Transactional(propagation = REQUIRES_NEW)` to ensure stats are saved even if main job transaction fails.
+- Validates field count matches `csv.expected-field-count` (throws `IllegalArgumentException` if not)
+- Parses date with `yyyy-MM-dd` format (throws `IllegalArgumentException` on invalid date)
+- Parses amounts with `BigDecimal` (throws `IllegalArgumentException` for non-empty invalid values)
+- Returns a fully populated `Transaction` object on success
+- Exceptions trigger Spring Batch's skip mechanism (up to `skipLimit` of 100 per job)
 
 #### TransactionItemWriter
 
-**Purpose**: Spring Batch ItemWriter that performs high-performance batch inserts using JdbcTemplate.
+**Purpose**: Spring Batch `ItemWriter<Transaction>` that performs high-performance batch inserts.
 
 **Location**: `com.transaction.batch.worker.batch.TransactionItemWriter`
 
 **Functionality**:
-- Uses JdbcTemplate with batch PreparedStatements
-- Commits chunks of 200 records
-- Direct SQL execution (no ORM overhead)
-- 2-3x faster than JPA for bulk inserts
+- Uses `JdbcTemplate.batchUpdate()` with `BatchPreparedStatementSetter` for bulk inserts
+- Oracle `INSERT ... LOG ERRORS INTO ERR$_TRANSACTION REJECT LIMIT UNLIMITED` prevents constraint violations from failing the entire chunk
+- Commits chunks of 200 records (configured in `BatchConfiguration`)
+- 2–3× faster than JPA/Hibernate for bulk inserts
 
 **Implementation**:
 ```java
 jdbcTemplate.batchUpdate(INSERT_SQL, new BatchPreparedStatementSetter() {
     @Override
     public void setValues(PreparedStatement ps, int i) throws SQLException {
-        Transaction transaction = transactions.get(i);
-        ps.setString(1, transaction.getTransactionId());
-        ps.setString(2, transaction.getCustomerId());
-        // ... set remaining fields
+        Transaction t = transactions.get(i);
+        ps.setString(1, t.getTransactionId());
+        ps.setString(2, t.getCustomerId());
+        // ... remaining fields
     }
-    
     @Override
-    public int getBatchSize() {
-        return transactions.size();
-    }
+    public int getBatchSize() { return transactions.size(); }
 });
 ```
 
+#### BatchJobStatsListener
+
+**Purpose**: Captures and persists statistics for each Spring Batch job execution.
+
+**Location**: `com.transaction.batch.worker.batch.BatchJobStatsListener`
+
+**Functionality**:
+- Implements `JobExecutionListener` — called before and after each job
+- Records pre-job Oracle error count (from `ERR$_TRANSACTION`) as a baseline; computes per-job delta at completion
+- Persists metrics to `BATCH_JOB_STATS` table using `REQUIRES_NEW` transaction (stats saved even if job fails)
+
+**Statistics Tracked**:
+- Job Execution ID, Job Instance ID, Job Name
+- Status, Exit Code, Exit Message
+- Start Time, End Time, Duration (seconds)
+- Read Count, Write Count, Skip Count, Commit Count, Rollback Count
+- Oracle error count (records routed to `ERR$_TRANSACTION` during this job)
+- Partition metadata: bucket, S3 key, byte range, partition number
+
 #### TransactionSkipListener
 
-**Purpose**: Logs detailed information about skipped records during batch processing.
+**Purpose**: Logs detailed information about records skipped during batch processing.
 
 **Location**: `com.transaction.batch.worker.batch.TransactionSkipListener`
 
 **Functionality**:
-- Logs errors during READ, PROCESS, and WRITE phases
-- Provides record details for troubleshooting
-- Tracks skip count (max 100 per job)
+- Logs errors during READ, PROCESS, and WRITE phases at WARN level
+- Provides record-level context for troubleshooting invalid data
+- Skip limit is 100 per job (configured in `BatchConfiguration`)
 
-### 4. Data Models
+---
+
+### 4. KafkaConsumerConfig
+
+**Purpose**: Configures the Kafka listener container factory with manual ACK, DLT error handling, and retry policy.
+
+**Location**: `com.transaction.batch.worker.config.KafkaConsumerConfig`
+
+**Key configuration**:
+```java
+// Consumer settings
+configProps.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);            // one message at a time
+configProps.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 1800000);  // 30 min for long jobs
+configProps.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 300000);     // 5 min
+configProps.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 60000);   // 1 min
+
+// Error handler: retry up to retryAttempts times, then route to DLT
+DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(dltKafkaTemplate());
+DefaultErrorHandler errorHandler = new DefaultErrorHandler(
+        recoverer, new FixedBackOff(retryBackoffMs, retryAttempts));
+factory.setCommonErrorHandler(errorHandler);
+```
+
+**DLT producer** uses `ByteArraySerializer` to write the raw Kafka message bytes to `amit-transaction-partitions.DLT` without re-serialization.
+
+---
+
+### 5. BatchJobLauncherConfig
+
+**Purpose**: Provides a synchronous `JobLauncher` bean.
+
+**Location**: `com.transaction.batch.worker.config.BatchJobLauncherConfig`
+
+```java
+@Bean
+public JobLauncher syncJobLauncher(JobRepository jobRepository) throws Exception {
+    TaskExecutorJobLauncher launcher = new TaskExecutorJobLauncher();
+    launcher.setJobRepository(jobRepository);
+    launcher.setTaskExecutor(new SyncTaskExecutor());
+    launcher.afterPropertiesSet();
+    return launcher;
+}
+```
+
+`SyncTaskExecutor` executes the batch job on the **calling thread** (the Kafka listener thread). `run()` returns only after the job reaches `COMPLETED` or `FAILED`. This ensures the Kafka ACK is tied to job completion rather than job launch.
+
+---
+
+### 6. Data Models
 
 #### PartitionData
 ```java
-public class PartitionData implements Serializable {
+public class PartitionData {
     private String bucketName;      // S3 bucket name
     private String key;             // S3 object key
     private long startByte;         // Start byte position
     private long endByte;           // End byte position
     private int partitionNumber;    // Logical partition identifier
-    private String jobExecutionId;  // Job correlation ID
+    private String jobExecutionId;  // Job correlation ID from master app
 }
 ```
 
@@ -210,47 +252,15 @@ public class Transaction {
     private String transactionId;        // Primary key
     private String customerId;           // Customer identifier
     private String transNum;             // Transaction number
-    private LocalDate transactionDate;   // Transaction date
-    private BigDecimal withdrawalAmount; // Withdrawal amount
-    private BigDecimal depositAmount;    // Deposit amount
-    private String transactionType;      // Transaction type
-    private BigDecimal balance;          // Account balance
+    private LocalDate transactionDate;   // Parsed with yyyy-MM-dd
+    private BigDecimal withdrawalAmount;
+    private BigDecimal depositAmount;
+    private String transactionType;      // e.g. CREDIT / DEBIT
+    private BigDecimal balance;
 }
 ```
 
-### 5. Configuration Components
-
-#### KafkaConsumerConfig
-
-**Purpose**: Configures Kafka consumer for reliable message processing.
-
-**Key Configuration**:
-```java
-// Manual acknowledgment for reliability
-configProps.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-
-// Process one message at a time
-configProps.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 1);
-
-// Longer timeout for processing
-configProps.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, 300000);
-
-// JSON deserializer configuration
-configProps.put(JsonDeserializer.TRUSTED_PACKAGES, "com.transaction.batch.worker.model");
-```
-
-#### AwsConfig
-
-**Purpose**: Configures AWS S3 client for downloading files.
-
-```java
-@Bean
-public S3Client s3Client() {
-    return S3Client.builder()
-        .region(Region.of(awsRegion))
-        .build();
-}
-```
+---
 
 ## Message Flow
 
@@ -258,7 +268,7 @@ public S3Client s3Client() {
 ```json
 {
   "bucketName": "transaction-data",
-  "key": "transactions/large-file.csv", 
+  "key": "transactions/large-file.csv",
   "startByte": 1000000,
   "endByte": 2000000,
   "partitionNumber": 5,
@@ -266,114 +276,136 @@ public S3Client s3Client() {
 }
 ```
 
-### 2. S3 Download Request
+### 2. S3 Byte-Range Download
 ```http
-GET /transaction-data/transactions/large-file.csv HTTP/1.1
-Host: s3.ap-south-1.amazonaws.com
+GET /transaction-data/transactions/large-file.csv
 Range: bytes=1000000-2000000
-Authorization: AWS4-HMAC-SHA256 ...
 ```
 
-### 3. CSV Data Processing
+### 3. CSV Parsing (default `#` delimiter)
 ```csv
-customerId#trans_num#transaction_id#transaction_date#withdrawal_amount#deposit_amount#transaction_type#balance
 673440#245894#MGEIQ3RW9Q#2021-12-23#4459.12#3011.44#CREDIT#70945.54
-401004#747963#Q2M88DH64S#2022-11-11#8775.47#1224.05#DEBIT#41002.02
 ```
 
 ### 4. Database Insert
 ```sql
-INSERT INTO TRANSACTION 
-(TRANSACTION_ID, CUSTOMER_ID, TRANS_NUM, TRANSACTION_DATE, 
- WITHDRAWAL_AMOUNT, DEPOSIT_AMOUNT, TRANSACTION_TYPE, BALANCE)
-VALUES 
-('TX12345', 'CUST001', 'TXN001', DATE '2024-01-15', 
- 100.00, 0.00, 'WITHDRAWAL', 1500.00)
+INSERT INTO TRANSACTION
+    (TRANSACTION_ID, CUSTOMER_ID, TRANS_NUM, TRANSACTION_DATE,
+     WITHDRAWAL_AMOUNT, DEPOSIT_AMOUNT, TRANSACTION_TYPE, BALANCE)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+LOG ERRORS INTO ERR$_TRANSACTION REJECT LIMIT UNLIMITED
 ```
+
+---
 
 ## Error Handling Strategies
 
-### 1. Kafka Message Processing Errors
-- **Strategy**: Don't acknowledge failed messages
-- **Result**: Kafka will redeliver the message
-- **Configuration**: Retry count managed by Kafka consumer settings
+### Record-Level (Spring Batch skip)
+- `IllegalArgumentException` (invalid field count, date, amount) and `ItemStreamException` are skippable
+- Up to 100 skips per job; logged by `TransactionSkipListener`
+- Constraint violations go to `ERR$_TRANSACTION` via `LOG ERRORS` — not counted as skips
 
-### 2. S3 Download Errors
-- **Common Issues**: Network timeouts, access denied, object not found
-- **Strategy**: Log error and throw exception to trigger message retry
-- **Retry Logic**: Handled by Kafka message redelivery
+### Job-Level (sync launcher + exit status check)
+- If `JobExecution.getExitStatus()` is not `COMPLETED`, `BatchJobService` throws `RuntimeException`
+- The exception propagates to `PartitionConsumerService`, which rethrows to the listener container
 
-### 3. CSV Parsing Errors
-- **Strategy**: Skip invalid records (up to 100 per job via Spring Batch skip limit)
-- **Invalid Records**: Logged with detailed information via TransactionSkipListener
-- **Partial Success**: Save valid records even if some fail
+### Kafka-Level (DefaultErrorHandler + DLT)
+- `DefaultErrorHandler` with `FixedBackOff(5000ms, 3 retries)` catches exceptions from the listener method
+- After 1 original + 3 retries = **4 total attempts**, the message is published to `amit-transaction-partitions.DLT`
+- The container seeks past the failed offset — no infinite redelivery loop
 
-### 4. Database Errors
-- **Strategy**: Transaction rollback for chunk and retry
-- **Connection Issues**: HikariCP handles connection recovery
-- **Constraint Violations**: Logged and may require manual intervention
+| Failure Scenario | Behavior |
+|---|---|
+| Invalid CSV record | Skipped (up to 100); rest of partition continues |
+| Transient DB error | Spring Batch step retry (up to 3 within the step) |
+| Constraint violation | `ERR$_TRANSACTION` table via `LOG ERRORS`; job continues |
+| Job exits FAILED | Exception thrown → DLT retry cycle |
+| Permanently failing | DLT after 4 total attempts; `consumeDeadLetter` logs DEAD LETTER |
+| Kafka redelivery of completed partition | `JobInstanceAlreadyCompleteException` caught; ACKed silently |
 
-## Performance Considerations
+---
 
-### Batch Processing
-```yaml
-# Spring Batch chunk size - commits every 200 records
-chunk: 200
+## REST API Endpoints
 
-# HikariCP connection pool settings
-spring:
-  datasource:
-    hikari:
-      maximum-pool-size: 10     # Max 10 connections
-      minimum-idle: 2           # Keep 2 connections idle
-      connection-timeout: 30000 # 30 second timeout
-```
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/health` | Health check — returns `{"status":"UP"}` |
+| GET | `/api/info` | Application name and version |
+| GET | `/api/stats` | All batch job statistics from `BATCH_JOB_STATS` |
+| GET | `/api/stats/{jobExecutionId}` | Stats for a specific job execution |
+| GET | `/api/stats/file/{fileName}` | Aggregated stats per S3 file (includes `runningPartitions` and `IN_PROGRESS` status) |
+| GET | `/api/jobs/running` | Count and details of currently running job executions |
+| GET | `/api/jobs/failed` | List failed jobs |
+| POST | `/api/jobs/restart/{jobExecutionId}` | Restart a failed job |
 
-### JdbcTemplate Batch Inserts
-- Uses native JDBC batch statements
-- 2-3x faster than JPA/Hibernate
-- Minimal memory overhead
-- Direct SQL execution
+Note: The application uses **custom REST endpoints** — Spring Boot Actuator is not included.
 
-### Memory Management
-- CSV records streamed from S3 (not loaded into memory)
-- Spring Batch processes in chunks of 200
-- No large collections held in memory
-- Efficient for large files
+### `GET /api/jobs/running`
 
-## Monitoring Endpoints
+Returns all job executions currently in `STARTED` state, sourced from Spring Batch's
+`BATCH_JOB_EXECUTION` table via `JobExplorer.findRunningJobExecutions()`.
 
-### Health Check
-```http
-GET /actuator/health
-```
-
-Response:
+**Sample response (jobs active)**:
 ```json
 {
-  "status": "UP",
-  "components": {
-    "db": {"status": "UP"},
-    "kafka": {"status": "UP"}
-  }
+  "runningJobCount": 3,
+  "runningJobs": [
+    { "jobExecutionId": 101, "fileName": "transactions_2024.csv",
+      "startTime": "2026-03-04T10:15:30", "elapsedSeconds": 45, "status": "STARTED" },
+    { "jobExecutionId": 102, "fileName": "transactions_2024.csv",
+      "startTime": "2026-03-04T10:15:31", "elapsedSeconds": 44, "status": "STARTED" }
+  ]
 }
 ```
 
-### Application Info
-```http
-GET /actuator/info
+**Sample response (batch complete)**:
+```json
+{ "runningJobCount": 0, "runningJobs": [] }
 ```
 
-## Logging Configuration
+### `GET /api/stats/file/{fileName}` — `overallStatus` values
 
-### Log Levels
+| `overallStatus` | Meaning |
+|---|---|
+| `IN_PROGRESS` | At least one partition is still actively running |
+| `COMPLETED` | All terminal partitions succeeded; no partitions running |
+| `PARTIAL_FAILURE` | Some partitions completed, some failed; none running |
+| `FAILED` | No partitions completed; all terminal partitions failed |
+
+The response also includes `runningPartitions` — the count of partitions currently in
+`BATCH_JOB_EXECUTION` with `STATUS = 'STARTED'` matching this file name.
+
+> **Note**: `partitionCount` reflects only terminal partitions (rows in `BATCH_JOB_STATS`).
+> `partitionCount + runningPartitions` = total partitions seen so far.
+
+---
+
+## Performance Considerations
+
+### Chunk Size
+- 200 records per chunk (hardcoded in `BatchConfiguration`)
+- Each chunk is committed as one database transaction
+- Maximum ~200 records held in memory at any time
+
+### Connection Pool
 ```yaml
-logging:
-  level:
-    com.transaction.batch.worker: DEBUG
-    org.springframework.kafka: INFO
-    org.springframework.batch: INFO
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+      auto-commit: false
 ```
+
+### Kafka Concurrency
+- 3 concurrent listener threads (`factory.setConcurrency(3)`)
+- Each listener thread blocks for its entire job duration (up to 30 min)
+- `ISOLATION_READ_COMMITTED` on the `JobRepository` prevents ORA-08177 for concurrent Spring Batch metadata inserts
+
+---
+
+## Logging
 
 ### Key Log Messages
 
@@ -382,54 +414,31 @@ logging:
 INFO  - Received partition data: partition=5, bytes=1000000-2000000, file=s3://bucket/file.csv
 INFO  - Starting batch job for partition 5
 INFO  - Writing 200 transactions to database using JDBC batch
-INFO  - Batch job completed for partition 5 with status: COMPLETED
+INFO  - Batch job completed successfully for partition 5 (executionId=45)
 INFO  - Successfully processed partition 5 for file file.csv using Spring Batch
+INFO  - Acknowledged Kafka message for partition 5
 ```
 
-#### Error Conditions
+#### Skipped Record
 ```
-ERROR - Skipped record during PROCESS phase. Record: [CUST123, TXN456, TX789, invalid-date, ...] | Error: Invalid date format...
+WARN  - Skipped record during PROCESS phase. Record: [...] | Error: Invalid date format
 ```
-ERROR - Failed to process partition 5 for file s3://bucket/file.csv: Connection timeout
-WARN  - Invalid date format in record 123 of partition 5: 2024-13-45
-WARN  - Skipping incomplete record 456 in partition 5: expected 8 fields, got 6
+
+#### DLT Routing
 ```
+ERROR - Failed to process partition 5 for file s3://bucket/file.csv: ...
+ERROR - DEAD LETTER: partition message permanently failed after max retries.
+        topic=amit-transaction-partitions.DLT, partition=0, offset=12, payloadBytes=256
+```
+
+---
 
 ## Testing
 
 ### Unit Tests
-- Located in `src/test/java`
-- Test individual service methods
-- Mock external dependencies (S3, Kafka, Database)
+- `TransactionItemProcessorTest` — 7 test cases; runs without Spring context or external dependencies
+- Run with: `mvn test -Dtest=TransactionItemProcessorTest`
 
 ### Integration Tests
-- Test complete message processing flow
-- Use embedded Kafka and H2 database
-- Verify end-to-end functionality
-
-### Example Test Data
-```java
-PartitionData testData = new PartitionData(
-    "test-bucket",
-    "test-file.csv", 
-    0L,
-    1000L,
-    1,
-    "test-job-123"
-);
-```
-
-## Security Considerations
-
-### AWS Credentials
-- Never hardcode in application.yml
-- Use IAM roles for EC2 deployment
-- Environment variables for local development
-
-### Database Credentials
-- Use encrypted configuration in production
-- Consider using AWS Secrets Manager or similar
-
-### Kafka Security
-- Configure SASL/SSL if required
-- Use proper authentication mechanisms
+- `BatchConfigurationIntegrationTest`, `WorkerApplicationTests`, `CsvPropertiesTest` require live Oracle + Kafka
+- Skip with: `mvn clean package -DskipTests`

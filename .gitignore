@@ -115,6 +115,7 @@ build/
 
 # VS Code
 .vscode/
+.claude/
 
 # Gradle
 .gradle

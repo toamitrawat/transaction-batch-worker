@@ -57,35 +57,41 @@ public class S3CsvItemReader implements ItemReader<String[]> {
     public String[] read() throws Exception, UnexpectedInputException, ParseException, NonTransientResourceException {
         if (!initialized) {
             initializeReader();
+            // Only mark initialized after successful setup (fix #6)
             initialized = true;
         }
 
         if (csvReader == null) {
-            return null; // End of data or reader not initialized
+            return null;
         }
 
-        // Skip header row if configured and not yet skipped
+        // Skip the first record unconditionally when skipHeader=true (fix #20).
+        // Removes the fragile content-based "customerid" detection.
         if (csvProperties.isSkipHeader() && !headerSkipped) {
-            String[] firstRecord = csvReader.readNext();
-            if (firstRecord != null && isHeaderRow(firstRecord)) {
-                log.debug("Skipped header row for partition {}", partitionData.getPartitionNumber());
-            } else {
-                // Not a header, return it as data
-                headerSkipped = true;
-                return firstRecord;
-            }
             headerSkipped = true;
+            String[] firstRecord = csvReader.readNext();
+            if (firstRecord == null) {
+                closeResources();
+                return null;
+            }
+            log.debug("Skipped header row for partition {}", partitionData.getPartitionNumber());
         }
 
-        // Read next record from stream
-        String[] record = csvReader.readNext();
-        
-        // If end of stream, close resources
+        // Read next record, closing resources on error to prevent leaks (fix #6)
+        String[] record;
+        try {
+            record = csvReader.readNext();
+        } catch (Exception e) {
+            log.error("Error reading CSV record for partition {}: {}", partitionData.getPartitionNumber(), e.getMessage());
+            closeResources();
+            throw e;
+        }
+
         if (record == null) {
             closeResources();
         }
 
-        return record; // Returns null when stream ends
+        return record;
     }
 
     private void initializeReader() throws IOException, CsvException {
@@ -94,32 +100,42 @@ public class S3CsvItemReader implements ItemReader<String[]> {
             throw new IllegalStateException("Partition data is required");
         }
 
-        log.info("Initializing streaming S3 CSV reader for partition {}, bytes {}-{}, delimiter: '{}'", 
+        // Validate byte-range before making the S3 request (fix #22)
+        partitionData.validateByteRange();
+
+        log.info("Initializing streaming S3 CSV reader for partition {}, bytes {}-{}, delimiter: '{}'",
                 partitionData.getPartitionNumber(),
                 partitionData.getStartByte(),
                 partitionData.getEndByte(),
                 csvProperties.getDelimiter());
 
-        GetObjectRequest getObjectRequest = GetObjectRequest.builder()
-                .bucket(partitionData.getBucketName())
-                .key(partitionData.getKey())
-                .range("bytes=" + partitionData.getStartByte() + "-" + partitionData.getEndByte())
-                .build();
+        try {
+            GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                    .bucket(partitionData.getBucketName())
+                    .key(partitionData.getKey())
+                    .range("bytes=" + partitionData.getStartByte() + "-" + partitionData.getEndByte())
+                    .build();
 
-        // Open S3 stream and keep it open for streaming reads
-        s3InputStream = s3Client.getObject(getObjectRequest);
-        bufferedReader = new BufferedReader(new InputStreamReader(s3InputStream, StandardCharsets.UTF_8));
+            s3InputStream = s3Client.getObject(getObjectRequest);
+            bufferedReader = new BufferedReader(new InputStreamReader(s3InputStream, StandardCharsets.UTF_8));
 
-        // Create CSV parser with configurable delimiter
-        CSVParser parser = new CSVParserBuilder()
-                .withSeparator(csvProperties.getDelimiterChar())
-                .build();
-        
-        csvReader = new CSVReaderBuilder(bufferedReader)
-                .withCSVParser(parser)
-                .build();
+            CSVParser parser = new CSVParserBuilder()
+                    .withSeparator(csvProperties.getDelimiterChar())
+                    .build();
 
-        log.info("Streaming CSV reader initialized for partition {}", partitionData.getPartitionNumber());
+            csvReader = new CSVReaderBuilder(bufferedReader)
+                    .withCSVParser(parser)
+                    .build();
+
+            log.info("Streaming CSV reader initialized for partition {}", partitionData.getPartitionNumber());
+
+        } catch (Exception e) {
+            // Clean up any partially opened resources to prevent leaks (fix #6)
+            log.error("Failed to initialize S3 CSV reader for partition {}: {}",
+                    partitionData.getPartitionNumber(), e.getMessage());
+            closeResources();
+            throw e;
+        }
     }
 
     /**
@@ -133,16 +149,20 @@ public class S3CsvItemReader implements ItemReader<String[]> {
             }
         } catch (IOException e) {
             log.warn("Error closing CSV reader: {}", e.getMessage());
+        } finally {
+            csvReader = null;
         }
-        
+
         try {
             if (bufferedReader != null) {
                 bufferedReader.close();
             }
         } catch (IOException e) {
             log.warn("Error closing buffered reader: {}", e.getMessage());
+        } finally {
+            bufferedReader = null;
         }
-        
+
         try {
             if (s3InputStream != null) {
                 s3InputStream.close();
@@ -150,19 +170,8 @@ public class S3CsvItemReader implements ItemReader<String[]> {
             }
         } catch (IOException e) {
             log.warn("Error closing S3 input stream: {}", e.getMessage());
+        } finally {
+            s3InputStream = null;
         }
-    }
-
-    /**
-     * Detects if the given record is a header row based on expected header content
-     */
-    private boolean isHeaderRow(String[] record) {
-        if (record.length != csvProperties.getExpectedFieldCount()) {
-            return false;
-        }
-        
-        // Check if first field looks like "customerId" header
-        String firstField = record[0].trim().toLowerCase();
-        return firstField.equals("customerid") || firstField.equals("customer_id");
     }
 }

@@ -37,6 +37,7 @@ public class BatchConfiguration {
     private final BatchJobStatsListener batchJobStatsListener;
     private final JdbcTemplate jdbcTemplate;
     private final DataSource dataSource;
+    private final CsvProperties csvProperties;
 
     /**
      * Custom JobRepository with READ_COMMITTED isolation level to avoid ORA-08177 errors.
@@ -66,7 +67,7 @@ public class BatchConfiguration {
     @Bean
     public Step processPartitionStep() throws Exception {
         return new StepBuilder("processPartitionStep", jobRepository())
-                .<String[], Transaction>chunk(200, transactionManager)
+                .<String[], Transaction>chunk(1000, transactionManager)
                 .reader(s3CsvItemReader(null))
                 .processor(transactionItemProcessor())
                 .writer(transactionItemWriter())
@@ -75,11 +76,10 @@ public class BatchConfiguration {
                 .retry(org.springframework.dao.TransientDataAccessException.class)
                 .retry(org.springframework.dao.DeadlockLoserDataAccessException.class)
                 .retry(org.springframework.dao.CannotAcquireLockException.class)
-                .skipLimit(100)
-                .skip(Exception.class)
-                .noSkip(org.springframework.dao.TransientDataAccessException.class)
-                .noSkip(org.springframework.dao.DeadlockLoserDataAccessException.class)
-                .noSkip(org.springframework.dao.CannotAcquireLockException.class)
+                .skipLimit(10000)
+                // Only skip data-quality exceptions — DB errors must fail the job, not silently skip records
+                .skip(IllegalArgumentException.class)
+                .skip(org.springframework.batch.item.ItemStreamException.class)
                 .listener(transactionSkipListener)
                 .build();
     }
@@ -92,7 +92,7 @@ public class BatchConfiguration {
 
     @Bean
     public TransactionItemProcessor transactionItemProcessor() {
-        return new TransactionItemProcessor();
+        return new TransactionItemProcessor(csvProperties);
     }
 
     @Bean

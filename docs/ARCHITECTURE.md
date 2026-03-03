@@ -4,55 +4,55 @@
 
 ### Distributed Processing Architecture
 
-The Transaction Batch Worker is part of a distributed transaction processing system designed to handle large-scale CSV file processing efficiently.
-
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                          DISTRIBUTED TRANSACTION PROCESSING SYSTEM          │
+│                    DISTRIBUTED TRANSACTION PROCESSING SYSTEM                 │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌─────────────────┐    ┌──────────────┐    ┌─────────────────────────────┐ │
-│  │   Master App    │    │    Kafka     │    │      Worker Apps           │ │
-│  │                 │    │   Message    │    │   (This Application)       │ │
-│  │ • File Analysis │───▶│    Queue     │───▶│                            │ │
-│  │ • Partitioning  │    │              │    │ • Message Processing       │ │
-│  │ • Job Control   │    │ Topics:      │    │ • S3 Download              │ │
-│  │                 │    │ - Partitions │    │ • CSV Parsing              │ │
-│  └─────────────────┘    │ - Status     │    │ • Database Storage         │ │
-│           │              └──────────────┘    └─────────────────────────────┘ │
-│           │                                                 │                │
-│           ▼                                                 ▼                │
-│  ┌─────────────────┐                                ┌─────────────────┐      │
-│  │     AWS S3      │◄───────────────────────────────│  Oracle Database│      │
-│  │                 │         Byte Range             │                 │      │
-│  │ • CSV Files     │         Downloads              │ • Transactions  │      │
-│  │ • Large Datasets│                                │ • Audit Trail   │      │
-│  └─────────────────┘                                └─────────────────┘      │
-│                                                                             │
+│                                                                              │
+│  ┌─────────────────┐    ┌──────────────────────────┐    ┌─────────────────┐ │
+│  │   Master App    │    │          Kafka           │    │  Worker Apps    │ │
+│  │                 │    │  amit-transaction-       │    │ (This App)      │ │
+│  │ • File Analysis │───▶│  partitions              │───▶│                 │ │
+│  │ • Partitioning  │    │                          │    │ • Kafka listener│ │
+│  │ • Job Control   │    │  amit-transaction-       │    │ • S3 Download   │ │
+│  │                 │    │  partitions.DLT          │◀───│ • CSV Parsing   │ │
+│  └─────────────────┘    └──────────────────────────┘    │ • DB Storage    │ │
+│           │                                              └─────────────────┘ │
+│           ▼                                                       │          │
+│  ┌─────────────────┐                                    ┌─────────────────┐ │
+│  │     AWS S3      │◄───────── byte-range download ─────│  Oracle Database│ │
+│  │ • CSV Files     │                                    │ • TRANSACTION   │ │
+│  │ • Large Datasets│                                    │ • ERR$_TRANSACTION│ │
+│  └─────────────────┘                                    │ • BATCH_JOB_*   │ │
+│                                                         │ • BATCH_JOB_STATS│ │
+│                                                         └─────────────────┘ │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Component Interaction Flow
 
-```mermaid
-sequenceDiagram
-    participant M as Master App
-    participant K as Kafka
-    participant W as Worker App
-    participant S3 as AWS S3
-    participant DB as Oracle DB
-
-    M->>S3: Upload CSV file
-    M->>M: Analyze file and create partitions
-    M->>K: Send PartitionData messages
-    K->>W: Deliver partition message
-    W->>S3: Download byte range
-    S3->>W: Return CSV data chunk
-    W->>W: Parse CSV records
-    W->>DB: Save transactions (batch)
-    W->>K: Acknowledge message
-    W->>M: Optional status update
 ```
+sequenceDiagram:
+  Master App → S3: Upload CSV file
+  Master App → Master App: Analyze file, create byte-range partitions
+  Master App → Kafka: Publish PartitionData messages
+  Kafka → Worker: Deliver message (offset not ACKed yet)
+  Worker → Worker: Launch batch job synchronously (listener thread blocks)
+  Worker → S3: GET byte range
+  S3 → Worker: CSV data chunk
+  Worker → Worker: Parse, validate, transform records
+  Worker → Oracle: Batch INSERT (LOG ERRORS for constraint violations)
+  Worker → Worker: Check ExitStatus == COMPLETED
+  Worker → Kafka: ACK offset (only on COMPLETED)
+
+  On failure:
+  Worker → Kafka Container: Rethrow exception
+  Kafka Container → Kafka Container: Retry up to retry-attempts times
+  Kafka Container → amit-transaction-partitions.DLT: Publish failed message
+  Worker DLT Listener: Log DEAD LETTER event
+```
+
+---
 
 ## Application Architecture
 
@@ -60,106 +60,95 @@ sequenceDiagram
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    PRESENTATION LAYER                       │
-│  ┌─────────────────┐  ┌─────────────────┐                  │
-│  │ Health Controller│  │ Actuator        │                  │
-│  │ /health         │  │ /actuator/*     │                  │
-│  └─────────────────┘  └─────────────────┘                  │
+│                    PRESENTATION LAYER                        │
+│  HealthController  BatchJobStatsController  GlobalException  │
+│  /api/health       /api/stats               Handler          │
+│  /api/info         /api/jobs/running                         │
+│                    /api/jobs/restart                         │
 ├─────────────────────────────────────────────────────────────┤
-│                     SERVICE LAYER                          │
-│  ┌─────────────────┐  ┌─────────────────┐                  │
-│  │Partition        │  │BatchJob         │                  │
-│  │Consumer Service │  │Service          │                  │
-│  │• Kafka Listener │  │• Job Launcher   │                  │
-│  │• Error Handling │  │• Job Parameters │                  │
-│  │• Acknowledgment │  │• Job Monitoring │                  │
-│  └─────────────────┘  └─────────────────┘                  │
+│                     SERVICE LAYER                            │
+│  ┌─────────────────────────┐  ┌──────────────────────────┐  │
+│  │ PartitionConsumerService│  │ BatchJobService          │  │
+│  │ • Kafka listener        │  │ • syncJobLauncher        │  │
+│  │ • ACK after COMPLETED   │  │ • SHA-256 idempotency key│  │
+│  │ • Rethrow on failure    │  │ • ExitStatus check       │  │
+│  │ • DLT listener          │  │                          │  │
+│  └─────────────────────────┘  └──────────────────────────┘  │
+│  ┌─────────────────────────┐  ┌──────────────────────────┐  │
+│  │BatchJobManagementService│  │ BatchJobStatsService     │  │
+│  │ • getRunningJobs()      │  │ • getStatsByFileName()   │  │
+│  │   JobExplorer.findRunning│  │ • runningPartitions count│  │
+│  │ • restartJob()          │  │ • IN_PROGRESS status     │  │
+│  │ • getFailedJobs()       │  │                          │  │
+│  └─────────────────────────┘  └──────────────────────────┘  │
 ├─────────────────────────────────────────────────────────────┤
-│                   BATCH PROCESSING LAYER                   │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────┐ │
-│  │S3CsvItemReader  │  │Transaction      │  │Transaction  │ │
-│  │• S3 Streaming   │  │ItemProcessor    │  │ItemWriter   │ │
-│  │• Byte Range     │  │• Validation     │  │• JDBC Batch │ │
-│  │• CSV Parsing    │  │• Transformation │  │• Fast Inserts│ │
-│  └─────────────────┘  └─────────────────┘  └─────────────┘ │
+│                 BATCH PROCESSING LAYER                       │
+│  S3CsvItemReader    TransactionItemProcessor  TransactionItem│
+│  • byte-range S3    • field count validation  Writer         │
+│  • OpenCSV stream   • date/amount parsing     • JdbcTemplate │
+│  • header skip      • throws on invalid data  • LOG ERRORS   │
+│                                               • 200 rec/chunk│
+│  BatchJobStatsListener   TransactionSkipListener             │
+│  • per-job Oracle delta  • skip event logging                │
 ├─────────────────────────────────────────────────────────────┤
-│                  INTEGRATION LAYER                         │
-│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────┐ │
-│  │ Kafka Consumer  │  │   AWS S3        │  │ JdbcTemplate│ │
-│  │ Configuration   │  │   Client        │  │• Batch Ops  │ │
-│  │• JSON Deserial. │  │• Range Requests │  │• Fast Insert│ │
-│  │• Manual Ack     │  │• Region Config  │  │• Transactions│ │
-│  └─────────────────┘  └─────────────────┘  └─────────────┘ │
-├─────────────────────────────────────────────────────────────┤
-│                    DATA LAYER                              │
-│  ┌─────────────────┐  ┌─────────────────┐                  │
-│  │   Data Models   │  │  Database       │                  │
-│  │• PartitionData  │  │• Oracle 21c     │                  │
-│  │• Transaction    │  │• Connection Pool│                  │
-│  │• POJOs          │  │• Transaction Mgmt│                  │
-│  └─────────────────┘  └─────────────────┘                  │
+│                  CONFIGURATION LAYER                         │
+│  KafkaConsumerConfig     BatchConfiguration  BatchJobLauncher│
+│  • DefaultErrorHandler   • JobRepository     Config          │
+│  • DeadLetterPublishing  • READ_COMMITTED    • syncJobLauncher│
+│    Recoverer             • Step definition   • SyncTaskExecutor│
+│  • FixedBackOff(5s, 3)   • retry/skip policy                 │
+│  • dltKafkaTemplate      AwsConfig  CsvProperties            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Message Processing Pipeline
 
 ```
-┌─────────────┐    ┌─────────────┐    ┌─────────────┐    ┌─────────────┐
-│  Kafka      │    │  Partition  │    │  BatchJob   │    │  Spring     │
-│  Message    │───▶│  Consumer   │───▶│  Service    │───▶│  Batch Job  │
-│  Reception  │    │  Service    │    │             │    │  Execution  │
-└─────────────┘    └─────────────┘    └─────────────┘    └─────────────┘
-       │                   │                   │                   │
-       ▼                   ▼                   ▼                   ▼
- • JSON Parsing      • Error Handling    • Job Params      • Read (S3)
- • Metadata Extract  • Logging          • Job Launch      • Process
- • Header Info       • Acknowledgment   • Monitor Status  • Write (JDBC)
-
-                                                            ┌─────────────┐
-                                                            │  Database   │
-                                                            │  Storage    │
-                                                            │  (Chunks)   │
-                                                            └─────────────┘
-                                                                   │
-                                                                   ▼
-                                                            • Batch Insert
-                                                            • 200 records/chunk
-                                                            • Transaction
+Kafka Message → PartitionConsumerService → BatchJobService → Spring Batch Job
+                       │                                            │
+                 Error Handling                              Read (S3 byte range)
+                 ACK on COMPLETED                           Process (validate/transform)
+                 Rethrow on failure                         Write (JDBC batch INSERT)
+                       │
+                       ▼
+              DefaultErrorHandler
+              FixedBackOff(5s, 3 retries)
+                       │
+               after 4 attempts
+                       ▼
+          amit-transaction-partitions.DLT
+          consumeDeadLetter() → ERROR log
 ```
+
+---
 
 ## Design Patterns
 
-### 1. Message-Driven Architecture
+### 1. Message-Driven Architecture with Bounded Retry
 
-**Pattern**: Event-Driven Consumer
-- **Components**: Kafka listeners, message handlers
-- **Benefits**: Loose coupling, scalability, fault tolerance
-- **Implementation**: `@KafkaListener` with manual acknowledgment
+**Pattern**: Event-Driven Consumer with Dead Letter Topic
+- Kafka listener triggers batch job; listener thread blocks until job completes
+- Failed jobs rethrow to `DefaultErrorHandler` which retries with `FixedBackOff`
+- After max retries, message published to DLT — no infinite loops
 
 ```java
-@KafkaListener(topics = "${kafka.topic.partition}", concurrency = "3")
+@KafkaListener(topics = "${kafka.topic.partition}", groupId = "${kafka.consumer.group-id}")
 public void consumePartition(@Payload PartitionData data, Acknowledgment ack) {
     try {
-        batchJobService.processPartitionWithBatch(data);
-        ack.acknowledge(); // Immediate acknowledgment after job launch (Option A)
+        batchJobService.processPartitionWithBatch(data); // blocks until COMPLETED
+        ack.acknowledge();                               // ACK only on success
     } catch (Exception e) {
-        // Don't acknowledge - message will be retried
-        throw new RuntimeException(e);
-    } finally {
-        // Ensure acknowledgment happens even on errors for Option A strategy
-        if (ack != null) {
-            ack.acknowledge();
-        }
+        log.error(...);
+        throw e;  // → DefaultErrorHandler → retry → DLT
     }
 }
 ```
 
 ### 2. Chunk-Oriented Processing Pattern (Spring Batch)
 
-**Pattern**: Read-Process-Write with Chunking
-- **Components**: ItemReader, ItemProcessor, ItemWriter
-- **Benefits**: Memory efficient, transactional, fault-tolerant
-- **Implementation**: Spring Batch with chunk size of 200
+**Pattern**: Read-Process-Write with chunking
+- Chunk size: 200 records per database transaction
+- Memory efficient: at most 200 records held in memory at once
 
 ```java
 .<String[], Transaction>chunk(200, transactionManager)
@@ -168,247 +157,174 @@ public void consumePartition(@Payload PartitionData data, Acknowledgment ack) {
     .writer(transactionItemWriter)
     .faultTolerant()
     .retryLimit(3)
-    .retry(org.springframework.dao.TransientDataAccessException.class)
-    .retry(org.springframework.dao.DeadlockLoserDataAccessException.class)
-    .retry(org.springframework.dao.CannotAcquireLockException.class)
+    .retry(TransientDataAccessException.class)
     .skipLimit(100)
-    .skip(Exception.class)
-    .noSkip(org.springframework.dao.TransientDataAccessException.class)
+    .skip(IllegalArgumentException.class)
+    .skip(ItemStreamException.class)
 ```
 
-### 3. Template Method Pattern for Database Access
+### 3. Synchronous Job Launcher (ACK after completion)
 
-**Pattern**: JdbcTemplate with BatchPreparedStatementSetter
-- **Components**: `TransactionItemWriter` using JdbcTemplate
-- **Benefits**: High performance, controlled SQL, no ORM overhead
-- **Implementation**: JDBC batch inserts (2-3x faster than JPA)
+**Pattern**: Blocking job execution tied to Kafka offset lifecycle
+- `SyncTaskExecutor` runs the job on the Kafka listener thread
+- Kafka offset is held un-ACKed for the entire job duration
+- `MAX_POLL_INTERVAL_MS = 1800000` (30 min) prevents consumer group rebalance
+
+### 4. Idempotent Job Execution
+
+**Pattern**: Content-addressed job identity
+- `uniqueJobId = SHA-256(bucketName|key|startByte|endByte)` is deterministic
+- Spring Batch detects redelivered messages as `JobInstanceAlreadyCompleteException`
+- `BatchJobService` catches it and returns normally — Kafka ACKs without reprocessing
+
+---
 
 ## Scalability Architecture
 
 ### Horizontal Scaling
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        KAFKA TOPIC                             │
-│           (amit-transaction-partitions)                        │
-│                                                                │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐      │
-│  │Partition │  │Partition │  │Partition │  │Partition │      │
-│  │    0     │  │    1     │  │    2     │  │    3     │      │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘      │
-└─────────────────────────────────────────────────────────────────┘
-        │             │             │             │
-        ▼             ▼             ▼             ▼
+┌──────────────────────────── Kafka Topic ──────────────────────────────┐
+│       amit-transaction-partitions (N partitions)                       │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐             │
+│  │Partition │  │Partition │  │Partition │  │Partition │             │
+│  │    0     │  │    1     │  │    2     │  │    3     │   ...       │
+│  └──────────┘  └──────────┘  └──────────┘  └──────────┘             │
+└───────┬──────────────┬──────────────┬──────────────┬─────────────────┘
+        │              │              │              │
+        ▼              ▼              ▼              ▼
 ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
-│   Worker    │ │   Worker    │ │   Worker    │ │   Worker    │
+│  Worker     │ │  Worker     │ │  Worker     │ │  Worker     │
 │ Instance 1  │ │ Instance 2  │ │ Instance 3  │ │ Instance 4  │
-│ Port: 8085  │ │ Port: 8086  │ │ Port: 8087  │ │ Port: 8088  │
-└─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘
-        │             │             │             │
-        └─────────────┼─────────────┼─────────────┘
-                      ▼
-            ┌─────────────────┐
-            │  Oracle Database│
-            │ (Shared Storage)│
-            └─────────────────┘
+│ (port 8085) │ │ (port 8086) │ │ (port 8087) │ │ (port 8088) │
+│ 3 listeners │ │ 3 listeners │ │ 3 listeners │ │ 3 listeners │
+└──────┬──────┘ └──────┬──────┘ └──────┬──────┘ └──────┬──────┘
+       └───────────────┴───────────────┴───────────────┘
+                               │
+                       ┌───────────────┐
+                       │ Oracle Database│
+                       │ (Shared)       │
+                       └───────────────┘
 ```
 
-**Scaling Characteristics**:
-- **Consumer Group**: All workers join same group (`transaction-workers`)
-- **Partition Assignment**: Kafka automatically distributes partitions
-- **Database Isolation**: Each worker has separate connection pool
-- **No Coordination**: Workers operate independently
+**Scaling characteristics**:
+- **Consumer group**: All workers join `transaction-workers-1`; Kafka distributes partitions automatically
+- **Intra-worker parallelism**: Each worker runs 3 concurrent listener threads
+- **No coordination needed**: Workers are stateless; each processes independently
+- **Database**: `READ_COMMITTED` isolation + connection pool handles concurrent writers
 
-### Vertical Scaling
-
-```yaml
-# Resource allocation per worker
-resources:
-  memory: "4Gi"      # JVM heap + overhead
-  cpu: "2"           # CPU cores for processing
-  connections:
-    database: 20     # Max database connections
-    kafka: 5         # Kafka consumer connections
-```
+---
 
 ## Fault Tolerance Design
 
-### Error Handling Strategy
+### Error Handling Pyramid
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    ERROR HANDLING PYRAMID                       │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                │
-│  ┌─────────────────────────────────────────────────────────┐   │
-│  │              CRITICAL ERRORS                            │   │
-│  │           (Stop Processing)                             │   │
-│  │  • Database connection lost                             │   │
-│  │  • Kafka broker unavailable                             │   │
-│  │  • S3 authentication failure                            │   │
-│  └─────────────────────────────────────────────────────────┘   │
-│                            ▲                                   │
-│  ┌─────────────────────────────────────────────────────────┐   │
-│  │                RECOVERABLE ERRORS                       │   │
-│  │               (Retry Message)                           │   │
-│  │  • S3 temporary unavailability                          │   │
-│  │  • Database transaction timeout                         │   │
-│  │  • Network connectivity issues                          │   │
-│  └─────────────────────────────────────────────────────────┘   │
-│                            ▲                                   │
-│  ┌─────────────────────────────────────────────────────────┐   │
-│  │                 RECORD ERRORS                           │   │
-│  │              (Log and Continue)                         │   │
-│  │  • Invalid date format                                  │   │
-│  │  • Missing CSV fields                                   │   │
-│  │  • Invalid numeric values                               │   │
-│  └─────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│              PERMANENTLY UNPROCESSABLE (DLT)                 │
+│  After 4 attempts (1 original + 3 retries) → DLT            │
+│  • Malformed Kafka payload                                   │
+│  • DB permanently down                                       │
+│  • Thread pool always saturated                              │
+├─────────────────────────────────────────────────────────────┤
+│              RECOVERABLE (Kafka Retry)                       │
+│  DefaultErrorHandler retries up to retry-attempts times      │
+│  • Transient S3 errors at job level                         │
+│  • DB connection failures at job launch                      │
+│  • Job exits FAILED/STOPPED/UNKNOWN                         │
+├─────────────────────────────────────────────────────────────┤
+│              CHUNK-LEVEL (Spring Batch Retry)                │
+│  Retried up to 3 times within the step                       │
+│  • TransientDataAccessException                             │
+│  • DeadlockLoserDataAccessException                         │
+│  • CannotAcquireLockException                               │
+├─────────────────────────────────────────────────────────────┤
+│              RECORD-LEVEL (Spring Batch Skip)                │
+│  Logged and skipped (up to 100 per job)                     │
+│  • InvalidArgumentException (bad date, amount, field count) │
+│  • ItemStreamException (S3 read error for specific record)  │
+├─────────────────────────────────────────────────────────────┤
+│              CONSTRAINT VIOLATIONS (Oracle LOG ERRORS)       │
+│  Routed to ERR$_TRANSACTION — job continues                  │
+│  • Duplicate TRANSACTION_ID                                  │
+│  • Other Oracle constraint violations                        │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-### Circuit Breaker Pattern (Future Enhancement)
-
-```java
-// Potential circuit breaker for S3 operations
-@CircuitBreaker(name = "s3-download", fallbackMethod = "fallbackDownload")
-public List<String[]> downloadAndParseCSV(PartitionData partitionData) {
-    // S3 download logic
-}
-
-public List<String[]> fallbackDownload(PartitionData partitionData, Exception ex) {
-    // Fallback logic or graceful degradation
-    log.error("S3 download failed, triggering fallback: {}", ex.getMessage());
-    throw new RuntimeException("S3 service unavailable", ex);
-}
-```
+---
 
 ## Data Flow Architecture
 
 ### Processing Data Flow
 
 ```
-┌─────────────┐
-│ CSV Record  │ "CUST001,TXN001,TX12345,2024-01-15,100.00,0.00,WITHDRAWAL,1500.00"
-└─────────────┘
+S3 byte range (raw bytes)
        │
-       ▼ Parse & Validate
-┌─────────────┐
-│String Array │ ["CUST001", "TXN001", "TX12345", "2024-01-15", "100.00", "0.00", "WITHDRAWAL", "1500.00"]
-└─────────────┘
+       ▼ OpenCSV parse (delimiter: #)
+String[] ["673440", "245894", "MGEIQ3RW9Q", "2021-12-23", "4459.12", "3011.44", "CREDIT", "70945.54"]
        │
-       ▼ Transform
-┌─────────────┐
-│Transaction  │ Transaction(transactionId="TX12345", customerId="CUST001", ...)
-│   Entity    │
-└─────────────┘
+       ▼ TransactionItemProcessor validates + transforms
+Transaction(transactionId="MGEIQ3RW9Q", customerId="673440", transactionDate=2021-12-23, ...)
        │
-       ▼ Batch Collect
-┌─────────────┐
-│List<Trans>  │ [Transaction1, Transaction2, ..., TransactionN]
-└─────────────┘
+       ▼ Chunk collection (200 records)
+List<Transaction>
        │
-       ▼ Database Save
-┌─────────────┐
-│ Persisted   │ Records saved to TRANSACTION table
-│ Records     │
-└─────────────┘
+       ▼ JdbcTemplate.batchUpdate() + LOG ERRORS
+TRANSACTION table (success) / ERR$_TRANSACTION table (constraint violation)
 ```
 
 ### Byte Range Processing
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                     S3 OBJECT (10GB CSV)                       │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                │
-│  Bytes: 0-2MB      │  Bytes: 2-4MB    │  Bytes: 4-6MB      │  │
-│  ┌─────────────┐   │  ┌─────────────┐ │  ┌─────────────┐   │  │
-│  │ Partition 1 │   │  │ Partition 2 │ │  │ Partition 3 │   │  │
-│  │   Worker A  │   │  │   Worker B  │ │  │   Worker C  │   │  │
-│  └─────────────┘   │  └─────────────┘ │  └─────────────┘   │  │
-│                                                                │
-│  ┌─────────────┐   │  ┌─────────────┐ │  ┌─────────────┐   │  │
-│  │ Partition 4 │   │  │ Partition 5 │ │  │ Partition 6 │   │  │
-│  │   Worker D  │   │  │   Worker A  │ │  │   Worker B  │   │  │
-│  └─────────────┘   │  └─────────────┘ │  └─────────────┘   │  │
-│  Bytes: 6-8MB      │  Bytes: 8-10MB   │  Bytes: 10GB End   │  │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────────────── S3 OBJECT (e.g. 10GB CSV) ──────────────────────────┐
+│                                                                               │
+│  Bytes 0–2MB         │  Bytes 2–4MB       │  Bytes 4–6MB                    │
+│  ┌───────────────┐   │  ┌─────────────┐   │  ┌─────────────┐                │
+│  │ Partition 1   │   │  │ Partition 2 │   │  │ Partition 3 │                │
+│  │ Worker A      │   │  │ Worker B    │   │  │ Worker C    │                │
+│  └───────────────┘   │  └─────────────┘   │  └─────────────┘                │
+│                                                                               │
+│  Master sets boundaries at newline positions — no partial records             │
+└───────────────────────────────────────────────────────────────────────────────┘
 ```
+
+---
 
 ## Security Architecture
 
-### Authentication Flow
+1. **AWS credentials**: Never hardcoded. Use IAM roles (EC2), environment variables, or AWS credentials file.
+2. **Database credentials**: Use environment variables or a secrets manager in production.
+3. **Data in transit**: HTTPS for S3, SSL for Kafka and Oracle.
+4. **Logging**: Sensitive field values are not logged (only record index and error message on skip).
 
-```
-┌─────────────┐    ┌─────────────┐    ┌─────────────┐
-│  Worker     │    │     AWS     │    │     S3      │
-│Application  │    │   IAM/STS   │    │   Bucket    │
-└─────────────┘    └─────────────┘    └─────────────┘
-       │                   │                   │
-       │ 1. Assume Role    │                   │
-       │──────────────────▶│                   │
-       │                   │                   │
-       │ 2. Temp Creds     │                   │
-       │◄──────────────────│                   │
-       │                   │                   │
-       │ 3. S3 Request (with temp creds)       │
-       │──────────────────────────────────────▶│
-       │                   │                   │
-       │ 4. CSV Data       │                   │
-       │◄──────────────────────────────────────│
-```
-
-### Data Security
-
-1. **In Transit**: HTTPS for S3, SSL for Kafka and database
-2. **At Rest**: S3 server-side encryption, Oracle transparent data encryption
-3. **Application**: No sensitive data in logs, secure configuration management
+---
 
 ## Performance Architecture
 
-### Optimization Strategies
+### Database Optimization
 
-#### Database Optimization
 ```yaml
-# Spring Batch chunk processing
 spring:
-  batch:
-    chunk-size: 200                   # Records per commit
-    
-# HikariCP connection pool
-datasource:
-  hikari:
-    maximum-pool-size: 10             # Max connections
-    minimum-idle: 2                   # Min idle connections
-    connection-timeout: 30000         # 30 seconds
-    auto-commit: false                # Manual transaction management
+  datasource:
+    hikari:
+      maximum-pool-size: 10    # supports 3 concurrent batch jobs + stats + metadata writes
+      minimum-idle: 2
+      auto-commit: false
+      connection-timeout: 30000
 ```
 
-#### JdbcTemplate Batch Processing
-```java
-// High-performance batch inserts using JdbcTemplate
-jdbcTemplate.batchUpdate(INSERT_SQL, new BatchPreparedStatementSetter() {
-    @Override
-    public void setValues(PreparedStatement ps, int i) throws SQLException {
-        Transaction transaction = transactions.get(i);
-        ps.setString(1, transaction.getTransactionId());
-        ps.setString(2, transaction.getCustomerId());
-        // ... set remaining fields
-    }
-    
-    @Override
-    public int getBatchSize() {
-        return transactions.size();
-    }
-});
-```
+### Chunk Processing
 
-#### Memory Optimization
-```java
-// Spring Batch streaming - processes in chunks, not all at once
-// ItemReader reads one record at a time
-// Chunks of 200 records are processed and committed
-// Memory footprint: ~200 records maximum in memory
-```
+- 200 records per chunk — balances throughput vs. rollback cost
+- Oracle `LOG ERRORS` avoids chunk-level rollback for constraint violations
+- Spring Batch step-level retry handles transient DB errors without rolling back the whole job
 
-This architecture ensures the Transaction Batch Worker can scale horizontally, handle failures gracefully, and process large volumes of transaction data efficiently while maintaining data consistency and security.
+### Kafka Consumer Tuning
+
+```yaml
+kafka.consumer:
+  max.poll.records: 1           # one message at a time — job runs synchronously
+  max.poll.interval.ms: 1800000 # 30 min — listener thread holds offset during job
+  session.timeout.ms: 300000    # 5 min broker-level heartbeat timeout
+  heartbeat.interval.ms: 60000  # 1 min heartbeat interval
+```

@@ -29,8 +29,19 @@ public class BatchJobManagementController {
     }
 
     /**
+     * Get currently running jobs
+     *
+     * @return Count and details of running job executions
+     */
+    @GetMapping("/running")
+    public ResponseEntity<Map<String, Object>> getRunningJobs() {
+        log.info("GET /api/jobs/running - Retrieving running jobs");
+        return ResponseEntity.ok(jobManagementService.getRunningJobs());
+    }
+
+    /**
      * Get list of failed jobs
-     * 
+     *
      * @return List of failed job executions
      */
     @GetMapping("/failed")

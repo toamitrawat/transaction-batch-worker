@@ -31,10 +31,7 @@ public class BatchJobStatsController {
         BatchJobStats stats = statsService.getStatsByJobExecutionId(jobExecutionId);
         
         if (stats == null) {
-            return ResponseEntity.ok(Map.of(
-                "success", false,
-                "message", "Stats not found for job execution ID: " + jobExecutionId
-            ));
+            return ResponseEntity.notFound().build();
         }
         
         return ResponseEntity.ok(Map.of(
@@ -56,22 +53,25 @@ public class BatchJobStatsController {
         BatchJobStatsService.FileStatsResponse response = statsService.getStatsByFileName(fileName);
         
         if (response == null) {
-            return ResponseEntity.ok(Map.of(
-                "success", false,
-                "message", "No stats found for file: " + fileName
-            ));
+            return ResponseEntity.notFound().build();
         }
         
         return ResponseEntity.ok(Map.of(
-            "success", true,
-            "fileName", response.getFileName(),
-            "partitionCount", response.getPartitionCount(),
+            "success",             true,
+            "fileName",            response.getFileName(),
+            "overallStatus",       response.getOverallStatus(),
+            "partitionCount",      response.getPartitionCount(),
+            "completedPartitions", response.getCompletedPartitions(),
+            "failedPartitions",    response.getFailedPartitions(),
+            "runningPartitions",   response.getRunningPartitions(),
             "summary", Map.of(
-                "totalRecordsRead", response.getTotalRecordsRead(),
-                "successfullyInserted", response.getSuccessfullyInserted(),
-                "oracleErrorTableCount", response.getOracleErrorTableCount(),
+                "totalRecordsRead",            response.getTotalRecordsRead(),
+                "successfullyInserted",        response.getSuccessfullyInserted(),
+                "totalFailed",                 response.getTotalFailed(),
+                "oracleErrorTableCount",       response.getOracleErrorTableCount(),
                 "skippedDueToTransientErrors", response.getSkippedDueToTransientErrors(),
-                "successRate", response.getSuccessRate()
+                "successRate",                 response.getSuccessRate(),
+                "failureRate",                 response.getFailureRate()
             ),
             "partitions", response.getPartitions()
         ));

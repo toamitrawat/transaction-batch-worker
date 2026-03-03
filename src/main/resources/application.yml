@@ -10,8 +10,8 @@ spring:
     hikari:
       transaction-isolation: TRANSACTION_READ_COMMITTED
       auto-commit: false
-      maximum-pool-size: 10
-      minimum-idle: 2
+      maximum-pool-size: 20
+      minimum-idle: 5
       connection-timeout: 30000
       idle-timeout: 600000
       max-lifetime: 1800000
@@ -41,18 +41,21 @@ kafka:
     partition: amit-transaction-partitions
   consumer:
     group-id: transaction-workers-1
+    retry-attempts: 3        # retries before routing to DLT (total = retry-attempts + 1)
+    retry-backoff-ms: 5000   # ms to wait between in-memory retries
 
 # CSV Processing Configuration
 csv:
   delimiter: "#"           # CSV field delimiter (can be changed to comma, pipe, etc.)
   skip-header: true        # Whether to skip the first row as header
+  expected-field-count: 8  # Expected number of fields per record
 
 server:
   port: 8085
 
 logging:
   level:
-    com.transaction.batch.worker: DEBUG
+    com.transaction.batch.worker: INFO
     org.springframework.kafka: INFO
     org.springframework.batch: INFO
   pattern:

@@ -4,63 +4,224 @@
 
 This guide covers monitoring, observability, and operational aspects of the Transaction Batch Worker application.
 
+Note: The application uses **custom REST endpoints** — Spring Boot Actuator is not included as a dependency.
+
+---
+
+## REST API Monitoring Endpoints
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/health` | Health check — returns `{"status":"UP"}` |
+| `GET /api/info` | Application name and version |
+| `GET /api/stats` | All batch job statistics from `BATCH_JOB_STATS` |
+| `GET /api/stats/{jobExecutionId}` | Stats for a specific job execution |
+| `GET /api/stats/file/{fileName}` | Aggregated stats per S3 file (with `runningPartitions` + `IN_PROGRESS` status) |
+| `GET /api/jobs/running` | Count and details of currently running job executions |
+| `GET /api/jobs/failed` | List failed jobs |
+| `POST /api/jobs/restart/{jobExecutionId}` | Restart a failed job |
+
+```bash
+# Health check
+curl http://localhost:8085/api/health
+
+# Is anything running right now?
+curl http://localhost:8085/api/jobs/running | jq '{running: .runningJobCount}'
+
+# All stats (pipe through jq for readability)
+curl http://localhost:8085/api/stats | jq .
+
+# Full status for a specific file (shows IN_PROGRESS while running)
+curl http://localhost:8085/api/stats/file/large-transactions.csv
+```
+
+---
+
 ## Application Metrics
 
-### Performance Metrics
+### Processing Throughput
 
-#### Processing Throughput
-- **Concurrent Jobs**: Up to 3 batch jobs running in parallel
-- **Records per partition**: Tracked in BATCH_JOB_STATS table
-- **Processing time**: Job duration from start to completion
-- **Database save time**: Chunk commit time (every 200 records)
-- **Job Launch Delay**: 50ms staggered delay to prevent ORA-08177
+- **Concurrent jobs**: Up to 3 batch jobs running in parallel (one per Kafka listener thread)
+- **Records per chunk**: 200 (committed to Oracle per transaction)
+- **ACK timing**: Kafka offset ACKed only after confirmed `COMPLETED` status
+- **DLT**: Permanently failing messages published to `amit-transaction-partitions.DLT` after 4 attempts
 
 ```
-INFO  - Batch job launched for partition 0 with execution ID: 45
-INFO  - Batch job launched for partition 1 with execution ID: 46  
-INFO  - Batch job launched for partition 2 with execution ID: 47
-INFO  - Job completed with status: COMPLETED - Read: 773777, Written: 773777
-INFO  - Successfully saved stats for job execution ID: 45 - Rows inserted: 1
+INFO  - Starting batch job for partition 0
+INFO  - Starting batch job for partition 1
+INFO  - Starting batch job for partition 2
+INFO  - Batch job completed successfully for partition 0 (executionId=45)
+INFO  - Acknowledged Kafka message for partition 0
+INFO  - Batch job completed successfully for partition 1 (executionId=46)
+INFO  - Acknowledged Kafka message for partition 1
 ```
 
-#### Resource Utilization
-- **Memory usage**: JVM heap and non-heap memory
-- **Database connections**: Active and idle connections
-- **Kafka consumer lag**: Messages waiting to be processed
+### In-Progress Visibility
+
+```bash
+# Global: is anything running?
+curl http://localhost:8085/api/jobs/running
+# → runningJobCount: 15  (still processing)
+# → runningJobCount: 0   (batch complete — check file stats)
+
+# Per-file: mid-run status
+curl http://localhost:8085/api/stats/file/transactions_2024.csv
+# overallStatus: IN_PROGRESS    ← set while runningPartitions > 0
+# runningPartitions: 15         ← from BATCH_JOB_EXECUTION STATUS=STARTED
+# completedPartitions: 75
+# failedPartitions: 5
+# partitionCount: 80            ← terminal only (BATCH_JOB_STATS rows)
+
+# Per-file: after completion
+# overallStatus: COMPLETED | PARTIAL_FAILURE | FAILED
+# runningPartitions: 0
+```
 
 ### Error Metrics
 
-#### Processing Errors
-- **Failed partitions**: Partitions that failed to process completely
-- **Invalid records**: CSV records that failed validation
-- **Database errors**: Constraint violations and connection issues
+- **DLT messages**: Count messages in `amit-transaction-partitions.DLT`
+- **Skipped records**: `skip_count` column in `BATCH_JOB_STATS`; also logged by `TransactionSkipListener`
+- **Oracle errors**: `ERR$_TRANSACTION` table for constraint violations; per-job delta in `BATCH_JOB_STATS`
+- **Failed jobs**: `status = 'FAILED'` rows in `BATCH_JOB_STATS`
 
+---
+
+## Database Monitoring
+
+### BATCH_JOB_STATS Queries
+
+```sql
+-- Recent job executions (last 20)
+SELECT job_execution_id, status, duration_seconds,
+       read_count, write_count, skip_count,
+       partition_number, file_key, byte_range
+FROM batch_job_stats
+ORDER BY start_time DESC
+FETCH FIRST 20 ROWS ONLY;
+
+-- Failed jobs requiring attention
+SELECT job_execution_id, status, exit_message,
+       bucket_name, file_key, byte_range, partition_number
+FROM batch_job_stats
+WHERE status = 'FAILED'
+ORDER BY start_time DESC;
+
+-- Performance metrics (last 24 hours)
+SELECT
+    COUNT(*)                                          AS total_jobs,
+    AVG(duration_seconds)                             AS avg_duration_sec,
+    MAX(duration_seconds)                             AS max_duration_sec,
+    SUM(read_count)                                   AS total_records_read,
+    SUM(write_count)                                  AS total_records_written,
+    SUM(skip_count)                                   AS total_skipped,
+    AVG(read_count / NULLIF(duration_seconds, 0))     AS avg_records_per_sec
+FROM batch_job_stats
+WHERE status = 'COMPLETED'
+  AND start_time > SYSDATE - 1;
+
+-- Oracle constraint violation errors per job
+SELECT job_execution_id, file_key, partition_number,
+       oracle_error_count
+FROM batch_job_stats
+WHERE oracle_error_count > 0
+ORDER BY start_time DESC;
 ```
-WARN  - Invalid date format in record 123 of partition 5: 2024-13-45
-ERROR - Failed to process partition 5: Connection timeout
+
+### Spring Batch Metadata Tables
+
+```sql
+-- All job executions with status
+SELECT bje.job_execution_id, bji.job_name,
+       bje.start_time, bje.end_time,
+       bje.status, bje.exit_code
+FROM batch_job_execution bje
+JOIN batch_job_instance bji ON bje.job_instance_id = bji.job_instance_id
+ORDER BY bje.start_time DESC;
+
+-- Step-level metrics for a specific job
+SELECT step_name, read_count, write_count,
+       filter_count, read_skip_count, write_skip_count,
+       process_skip_count, rollback_count, exit_code
+FROM batch_step_execution
+WHERE job_execution_id = :jobExecutionId;
 ```
+
+### Oracle Error Table
+
+```sql
+-- Constraint violations routed by LOG ERRORS
+SELECT ora_err_number$, ora_err_mesg$, ora_err_timestamp$,
+       transaction_id, customer_id
+FROM err$_transaction
+ORDER BY ora_err_timestamp$ DESC
+FETCH FIRST 50 ROWS ONLY;
+
+-- Count errors per day
+SELECT TRUNC(ora_err_timestamp$) AS error_date, COUNT(*) AS error_count
+FROM err$_transaction
+GROUP BY TRUNC(ora_err_timestamp$)
+ORDER BY error_date DESC;
+```
+
+---
+
+## Kafka Monitoring
+
+### Consumer Group Lag
+
+```bash
+# Main consumer group
+kafka-consumer-groups.sh --bootstrap-server localhost:29092 \
+  --describe --group transaction-workers-1
+
+# DLT consumer group (should stay at lag=0 between runs)
+kafka-consumer-groups.sh --bootstrap-server localhost:29092 \
+  --describe --group transaction-workers-1-dlt
+```
+
+### Dead Letter Topic
+
+```bash
+# Count messages in DLT
+kafka-run-class.sh kafka.tools.GetOffsetShell \
+  --broker-list localhost:29092 \
+  --topic amit-transaction-partitions.DLT \
+  --time -1
+
+# Inspect DLT message content
+kafka-console-consumer.sh \
+  --topic amit-transaction-partitions.DLT \
+  --bootstrap-server localhost:29092 \
+  --from-beginning \
+  --property print.timestamp=true \
+  --property print.offset=true
+```
+
+**DLT log pattern to watch for**:
+```
+ERROR - DEAD LETTER: partition message permanently failed after max retries.
+        topic=amit-transaction-partitions.DLT, partition=0, offset=12, payloadBytes=256
+```
+
+---
 
 ## Logging Configuration
 
-### Production Logging Setup
-
-Create `logback-spring.xml` for structured logging:
+### Production Logging (`logback-spring.xml`)
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration>
-    <!-- Console appender for development -->
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>
             <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
-    
-    <!-- File appender for production -->
+
     <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>logs/transaction-worker.log</file>
+        <file>logs/transaction-batch-worker.log</file>
         <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
-            <fileNamePattern>logs/transaction-worker.%d{yyyy-MM-dd}.%i.gz</fileNamePattern>
+            <fileNamePattern>logs/transaction-batch-worker.%d{yyyy-MM-dd}.%i.gz</fileNamePattern>
             <maxFileSize>100MB</maxFileSize>
             <maxHistory>30</maxHistory>
             <totalSizeCap>10GB</totalSizeCap>
@@ -69,8 +230,7 @@ Create `logback-spring.xml` for structured logging:
             <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
-    
-    <!-- Error file appender -->
+
     <appender name="ERROR_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>logs/errors.log</file>
         <filter class="ch.qos.logback.classic.filter.LevelFilter">
@@ -86,19 +246,16 @@ Create `logback-spring.xml` for structured logging:
             <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
-    
-    <!-- Application-specific loggers -->
+
     <logger name="com.transaction.batch.worker" level="INFO" additivity="false">
         <appender-ref ref="CONSOLE"/>
         <appender-ref ref="FILE"/>
         <appender-ref ref="ERROR_FILE"/>
     </logger>
-    
-    <!-- Framework loggers -->
+
     <logger name="org.springframework.kafka" level="WARN"/>
-    <logger name="org.hibernate.SQL" level="WARN"/>
-    <logger name="org.springframework.transaction" level="WARN"/>
-    
+    <logger name="org.springframework.batch" level="INFO"/>
+
     <root level="INFO">
         <appender-ref ref="CONSOLE"/>
         <appender-ref ref="FILE"/>
@@ -108,353 +265,145 @@ Create `logback-spring.xml` for structured logging:
 
 ### Log Analysis Patterns
 
-#### Successful Processing Pattern
 ```bash
-grep "Successfully processed" logs/transaction-worker.log | tail -10
+# Successful completions
+grep "Batch job completed successfully" logs/transaction-batch-worker.log | tail -20
+
+# Failed jobs
+grep "Batch job.*non-COMPLETED" logs/transaction-batch-worker.log
+
+# DLT events
+grep "DEAD LETTER" logs/transaction-batch-worker.log
+
+# Skipped records
+grep "Skipped record during" logs/transaction-batch-worker.log | wc -l
+
+# ORA-08177 (should be zero with current config)
+grep "ORA-08177" logs/transaction-batch-worker.log
+
+# All errors
+grep "ERROR" logs/errors.log | tail -50
 ```
 
-#### Error Analysis
-```bash
-# Find all errors
-grep "ERROR" logs/transaction-worker.log | tail -20
-
-# Find specific error types
-grep "Failed to process partition" logs/transaction-worker.log
-grep "Invalid.*format" logs/transaction-worker.log
-grep "ORA-08177" logs/transaction-worker.log  # Serialization errors
-grep "Batch job execution failed" logs/transaction-worker.log
-```
-
-### Batch Job Statistics Monitoring
-
-#### Query Job Statistics
-```sql
--- Recent job executions
-SELECT job_execution_id, job_name, status, 
-       start_time, end_time, duration_seconds,
-       read_count, write_count, skip_count
-FROM batch_job_stats
-ORDER BY start_time DESC
-FETCH FIRST 20 ROWS ONLY;
-
--- Failed jobs
-SELECT job_execution_id, status, exit_message, 
-       bucket_name, file_key, byte_range
-FROM batch_job_stats
-WHERE status = 'FAILED'
-ORDER BY start_time DESC;
-
--- Performance metrics
-SELECT 
-    AVG(duration_seconds) as avg_duration,
-    AVG(read_count) as avg_records,
-    AVG(read_count / NULLIF(duration_seconds, 0)) as avg_records_per_second
-FROM batch_job_stats
-WHERE status = 'COMPLETED'
-    AND start_time > SYSDATE - 1;  -- Last 24 hours
-```
-
-## Health Monitoring
-
-### Spring Boot Actuator Setup
-
-Add to `application.yml`:
-
-```yaml
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health,info,metrics,prometheus
-  endpoint:
-    health:
-      show-details: always
-  metrics:
-    export:
-      prometheus:
-        enabled: true
-```
-
-### Health Endpoints
-
-#### Application Health
-```bash
-curl http://localhost:8085/actuator/health
-```
-
-Response:
-```json
-{
-  "status": "UP",
-  "components": {
-    "db": {
-      "status": "UP",
-      "details": {
-        "database": "Oracle",
-        "validationQuery": "SELECT 1 FROM DUAL"
-      }
-    },
-    "kafka": {
-      "status": "UP"
-    },
-    "diskSpace": {
-      "status": "UP",
-      "details": {
-        "total": 499963174912,
-        "free": 91943432192,
-        "threshold": 10485760
-      }
-    }
-  }
-}
-```
-
-#### Application Info
-```bash
-curl http://localhost:8085/actuator/info
-```
-
-### Custom Health Indicators
-
-Create custom health checks:
-
-```java
-@Component
-public class S3HealthIndicator implements HealthIndicator {
-    
-    private final S3Client s3Client;
-    
-    @Override
-    public Health health() {
-        try {
-            // Test S3 connectivity
-            s3Client.listBuckets();
-            return Health.up()
-                .withDetail("s3", "Connection successful")
-                .build();
-        } catch (Exception e) {
-            return Health.down()
-                .withDetail("s3", "Connection failed: " + e.getMessage())
-                .build();
-        }
-    }
-}
-```
-
-## Prometheus Metrics
-
-### Enable Metrics Collection
-
-Add dependency to `pom.xml`:
-
-```xml
-<dependency>
-    <groupId>io.micrometer</groupId>
-    <artifactId>micrometer-registry-prometheus</artifactId>
-</dependency>
-```
-
-### Key Metrics
-
-#### Application Metrics
-- `kafka_consumer_lag_total`: Consumer lag per partition
-- `database_connection_active`: Active database connections
-- `partition_processing_duration_seconds`: Time to process partitions
-- `transaction_records_processed_total`: Total records processed
-
-#### JVM Metrics
-- `jvm_memory_used_bytes`: Memory usage
-- `jvm_gc_pause_seconds`: Garbage collection metrics
-- `jvm_threads_live_threads`: Thread count
-
-#### System Metrics
-- `system_cpu_usage`: CPU utilization
-- `disk_free_bytes`: Available disk space
-
-### Prometheus Configuration
-
-`prometheus.yml`:
-```yaml
-global:
-  scrape_interval: 15s
-
-scrape_configs:
-  - job_name: 'transaction-worker'
-    static_configs:
-      - targets: ['localhost:8085']
-    metrics_path: '/actuator/prometheus'
-    scrape_interval: 10s
-```
-
-## Grafana Dashboards
-
-### Worker Performance Dashboard
-
-Key panels:
-1. **Processing Rate**: Records processed per minute
-2. **Consumer Lag**: Kafka consumer lag over time
-3. **Error Rate**: Failed partitions per hour
-4. **Database Connections**: Active/idle connection pool status
-5. **Memory Usage**: JVM heap and non-heap memory
-6. **Processing Time**: Average partition processing duration
-
-### Sample Grafana Queries
-
-#### Processing Rate
-```promql
-rate(transaction_records_processed_total[5m])
-```
-
-#### Consumer Lag
-```promql
-kafka_consumer_lag_total{group="transaction-workers"}
-```
-
-#### Error Rate
-```promql
-rate(partition_processing_errors_total[5m])
-```
-
-#### Memory Usage
-```promql
-jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"} * 100
-```
+---
 
 ## Alerting
 
 ### Critical Alerts
 
+#### DLT Messages (Action Required)
+```yaml
+- alert: DeadLetterMessages
+  description: "Messages in DLT mean partitions failed permanently and need investigation"
+  check: "kafka topic offset for amit-transaction-partitions.DLT increasing"
+  severity: critical
+  action: "Check logs for root cause, fix issue, republish from DLT"
+```
+
+#### Failed Batch Jobs
+```yaml
+- alert: FailedBatchJobs
+  description: "Jobs in FAILED status in BATCH_JOB_STATS"
+  check: "SELECT COUNT(*) FROM batch_job_stats WHERE status='FAILED' AND start_time > SYSDATE - 1/24"
+  severity: critical
+```
+
 #### High Consumer Lag
 ```yaml
 - alert: HighConsumerLag
-  expr: kafka_consumer_lag_total > 1000
-  for: 5m
-  labels:
-    severity: warning
-  annotations:
-    summary: "High Kafka consumer lag"
-    description: "Consumer lag is {{ $value }} messages"
-```
-
-#### Processing Failures
-```yaml
-- alert: HighErrorRate
-  expr: rate(partition_processing_errors_total[5m]) > 0.1
-  for: 2m
-  labels:
-    severity: critical
-  annotations:
-    summary: "High partition processing error rate"
-    description: "Error rate is {{ $value }} per second"
-```
-
-#### Database Connection Issues
-```yaml
-- alert: DatabaseConnectionsLow
-  expr: database_connection_active / database_connection_max > 0.8
-  for: 5m
-  labels:
-    severity: warning
-  annotations:
-    summary: "Database connection pool nearly exhausted"
+  description: "Kafka consumer lag is growing — workers falling behind"
+  check: "kafka-consumer-groups lag for transaction-workers-1"
+  threshold: "> 100 messages"
+  severity: warning
 ```
 
 ### Warning Alerts
 
-#### Memory Usage
+#### High Skip Rate
 ```yaml
-- alert: HighMemoryUsage
-  expr: jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"} > 0.8
-  for: 10m
-  labels:
-    severity: warning
-  annotations:
-    summary: "High memory usage"
+- alert: HighSkipRate
+  description: "Many records being skipped — likely data quality issue"
+  check: "SELECT AVG(skip_count) FROM batch_job_stats WHERE start_time > SYSDATE - 1"
+  threshold: "> 10 average skips per job"
+  severity: warning
 ```
 
-#### Slow Processing
+#### High Oracle Error Count
 ```yaml
-- alert: SlowProcessing
-  expr: partition_processing_duration_seconds > 60
-  for: 5m
-  labels:
-    severity: warning
-  annotations:
-    summary: "Partition processing taking too long"
+- alert: HighOracleErrors
+  description: "Many records going to ERR$_TRANSACTION — possible duplicate data"
+  check: "SELECT SUM(oracle_error_count) FROM batch_job_stats WHERE start_time > SYSDATE - 1"
+  threshold: "> 1000 Oracle errors per day"
+  severity: warning
 ```
+
+---
 
 ## Operational Procedures
 
 ### Daily Monitoring Checklist
 
-1. **Check Application Health**
+1. **Check application health**:
    ```bash
-   curl -s http://localhost:8085/actuator/health | jq '.status'
+   curl -s http://localhost:8085/api/health
    ```
 
-2. **Monitor Consumer Lag**
+2. **Check for active batch jobs** (start of shift):
+   ```bash
+   curl -s http://localhost:8085/api/jobs/running | jq '{running: .runningJobCount}'
+   ```
+
+3. **Check for DLT messages**:
+   ```bash
+   grep "DEAD LETTER" logs/transaction-batch-worker.log | tail -10
+   ```
+
+4. **Monitor consumer lag**:
    ```bash
    kafka-consumer-groups.sh --bootstrap-server localhost:29092 \
-     --describe --group transaction-workers
+     --describe --group transaction-workers-1
    ```
 
-3. **Review Error Logs**
+5. **Review error logs**:
    ```bash
-   grep -c "ERROR" logs/transaction-worker.log
    tail -50 logs/errors.log
+   grep -c "ERROR" logs/transaction-batch-worker.log
    ```
 
-4. **Check Processing Stats**
+6. **Check processing stats**:
+   ```sql
+   SELECT status, COUNT(*), AVG(duration_seconds), SUM(read_count)
+   FROM batch_job_stats
+   WHERE start_time > SYSDATE - 1
+   GROUP BY status;
+   ```
+
+### Responding to DLT Messages
+
+1. Check application logs for the error that caused the repeated failures
+2. Fix the root cause (S3 access, DB connectivity, malformed data in master app)
+3. Inspect the DLT message payload:
    ```bash
-   grep "Successfully processed" logs/transaction-worker.log | \
-     tail -10 | awk '{sum+=$7} END {print "Average records:", sum/NR}'
+   kafka-console-consumer.sh --topic amit-transaction-partitions.DLT \
+     --bootstrap-server localhost:29092 --from-beginning
+   ```
+4. If the message is valid and the root cause is fixed, republish to the main topic:
+   ```bash
+   # Read one message from DLT and republish
+   kafka-console-consumer.sh --topic amit-transaction-partitions.DLT \
+     --bootstrap-server localhost:29092 --from-beginning --max-messages 1 | \
+   kafka-console-producer.sh --topic amit-transaction-partitions \
+     --bootstrap-server localhost:29092
+   ```
+5. Or use the REST API to restart if the Spring Batch job was recorded:
+   ```bash
+   curl -X POST http://localhost:8085/api/jobs/restart/{jobExecutionId}
    ```
 
 ### Weekly Review
 
-1. **Performance Trends**: Review processing throughput over time
-2. **Error Analysis**: Categorize and analyze error patterns
-3. **Resource Usage**: Check memory, CPU, and database trends
-4. **Capacity Planning**: Assess if scaling is needed
-
-### Alerting Integration
-
-#### Slack Integration
-```yaml
-receivers:
-  - name: 'slack-alerts'
-    slack_configs:
-      - api_url: 'YOUR_SLACK_WEBHOOK_URL'
-        channel: '#alerts'
-        title: 'Transaction Worker Alert'
-        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ end }}'
-```
-
-#### Email Integration
-```yaml
-receivers:
-  - name: 'email-alerts'
-    email_configs:
-      - to: 'ops-team@company.com'
-        subject: 'Transaction Worker Alert'
-        body: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
-```
-
-## Troubleshooting Monitoring Issues
-
-### Metrics Not Appearing
-1. Verify Actuator endpoints are enabled
-2. Check if Prometheus is scraping the correct endpoint
-3. Verify network connectivity between services
-
-### High Memory Usage
-1. Check for memory leaks in logs
-2. Analyze heap dump if available
-3. Consider increasing heap size or optimizing batch sizes
-
-### Dashboard Issues
-1. Verify Prometheus data source in Grafana
-2. Check query syntax and metric names
-3. Ensure time ranges are appropriate
-
-This monitoring setup provides comprehensive observability into the Transaction Batch Worker application, enabling proactive issue detection and performance optimization.
+1. **Throughput trends**: Average `duration_seconds` and `read_count` per day
+2. **Error analysis**: Classify skip reasons from `TransactionSkipListener` log entries
+3. **DLT audit**: Ensure DLT messages have been reviewed and actioned
+4. **ERR$_TRANSACTION cleanup**: Archive or purge old constraint violation records
+5. **Capacity planning**: If consumer lag is growing, consider adding worker instances

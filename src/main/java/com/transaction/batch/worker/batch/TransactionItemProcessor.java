@@ -2,9 +2,9 @@ package com.transaction.batch.worker.batch;
 
 import com.transaction.batch.worker.config.CsvProperties;
 import com.transaction.batch.worker.model.Transaction;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.batch.item.ItemProcessor;
-import org.springframework.beans.factory.annotation.Autowired;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -12,12 +12,12 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 
 @Slf4j
+@RequiredArgsConstructor
 public class TransactionItemProcessor implements ItemProcessor<String[], Transaction> {
 
     private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
-    @Autowired
-    private CsvProperties csvProperties;
+    private final CsvProperties csvProperties;
 
     @Override
     public Transaction process(String[] record) throws Exception {
@@ -53,15 +53,16 @@ public class TransactionItemProcessor implements ItemProcessor<String[], Transac
     }
 
     private BigDecimal parseBigDecimal(String value, String fieldName) {
+        String cleanValue = value.trim();
+        if (cleanValue.isEmpty()) {
+            return BigDecimal.ZERO;
+        }
         try {
-            String cleanValue = value.trim();
-            if (cleanValue.isEmpty()) {
-                return BigDecimal.ZERO;
-            }
             return new BigDecimal(cleanValue);
         } catch (NumberFormatException e) {
-            log.warn("Invalid {} amount, defaulting to zero: {}", fieldName, value);
-            return BigDecimal.ZERO;
+            // Non-empty but unparseable — reject the record so Spring Batch skip logic fires
+            throw new IllegalArgumentException(
+                String.format("Invalid %s value '%s': not a valid number", fieldName, value), e);
         }
     }
 }

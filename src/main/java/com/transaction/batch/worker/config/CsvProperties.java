@@ -1,11 +1,14 @@
 package com.transaction.batch.worker.config;
 
+import jakarta.validation.constraints.Min;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.validation.annotation.Validated;
 
 @Configuration
 @ConfigurationProperties(prefix = "csv")
+@Validated
 @Data
 public class CsvProperties {
     
@@ -23,6 +26,7 @@ public class CsvProperties {
     /**
      * Expected number of fields per record (default: 8)
      */
+    @Min(value = 1, message = "csv.expected-field-count must be at least 1")
     private int expectedFieldCount = 8;
     
     /**

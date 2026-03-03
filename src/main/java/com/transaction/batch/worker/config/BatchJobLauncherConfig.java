@@ -5,30 +5,28 @@ import org.springframework.batch.core.launch.support.TaskExecutorJobLauncher;
 import org.springframework.batch.core.repository.JobRepository;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.task.TaskExecutor;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.core.task.SyncTaskExecutor;
 
 @Configuration
 public class BatchJobLauncherConfig {
 
+    /**
+     * Synchronous job launcher — run() blocks the calling thread until the job
+     * reaches a terminal state (COMPLETED or FAILED).
+     *
+     * The Kafka listener thread holds the Kafka offset un-ACKed for the full
+     * duration of the job, so ACK is issued only after confirmed completion.
+     * MAX_POLL_INTERVAL_MS (30 min) is already configured to accommodate this.
+     *
+     * Kafka concurrency=3 means up to 3 listener threads can run batch jobs
+     * simultaneously; ISOLATION_READ_COMMITTED in BatchConfiguration prevents
+     * ORA-08177 on the Spring Batch metadata tables.
+     */
     @Bean
-    public TaskExecutor batchTaskExecutor() {
-        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(3); // Match Kafka concurrency
-        executor.setMaxPoolSize(10);
-        executor.setQueueCapacity(100);
-        executor.setThreadNamePrefix("batch-");
-        executor.setWaitForTasksToCompleteOnShutdown(true);
-        executor.setAwaitTerminationSeconds(30);
-        executor.initialize();
-        return executor;
-    }
-
-    @Bean
-    public JobLauncher asyncJobLauncher(JobRepository jobRepository, TaskExecutor batchTaskExecutor) throws Exception {
+    public JobLauncher syncJobLauncher(JobRepository jobRepository) throws Exception {
         TaskExecutorJobLauncher launcher = new TaskExecutorJobLauncher();
         launcher.setJobRepository(jobRepository);
-        launcher.setTaskExecutor(batchTaskExecutor);
+        launcher.setTaskExecutor(new SyncTaskExecutor());
         launcher.afterPropertiesSet();
         return launcher;
     }

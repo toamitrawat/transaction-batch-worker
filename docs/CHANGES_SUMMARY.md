@@ -1,105 +1,172 @@
-# Documentation Update Summary
+# Changes Summary
 
-## Changes Made to Codebase
+This document tracks the significant changes made to the Transaction Batch Worker codebase across development sessions.
 
-### Removed Components
-1. **TransactionProcessingService.java** - Replaced by Spring Batch processing
-2. **TransactionRepository.java** - No longer using JPA
-3. **PartitionDataTasklet.java** - Unused dead code
-4. **JPA/Hibernate** - Removed all JPA annotations and dependencies
+---
 
-### Updated Components
-1. **TransactionItemWriter** - Now uses JdbcTemplate instead of JPA
-   - Uses `jdbcTemplate.batchUpdate()` with BatchPreparedStatementSetter
-   - 2-3x faster performance for bulk inserts
-   
-2. **TransactionItemProcessor** - Now throws exceptions instead of returning null
-   - Properly integrates with Spring Batch skip mechanism
-   
-3. **Transaction.java** - Now a POJO (removed all JPA annotations)
-   - No longer an @Entity
-   - Simple data class with Lombok annotations
+## Session 4 — 2026-03-04: In-Progress Batch Status Visibility
 
-4. **BatchConfiguration** - Updated to use JdbcTemplate
-   - Added TransactionSkipListener for error tracking
-   - Chunk size increased from 50 to 200 records
+### Problem
+Support personnel had no way to determine whether a batch was still running or had finished,
+and no way to see how many partitions were actively processing for a given file.
+`BATCH_JOB_STATS` is only written after a job reaches a terminal state, leaving in-flight
+partitions invisible.
 
-5. **application.yml** - Cleaned up configuration
-   - Removed all JPA/Hibernate configuration
-   - Changed batch schema initialization to 'never'
-   - Removed Hibernate logging
+### Changes
 
-### New Components
-1. **TransactionSkipListener** - Logs detailed skip information
-   - Tracks errors in READ, PROCESS, and WRITE phases
-   - Provides record-level troubleshooting details
+#### `BatchJobManagementService.java` — `getRunningJobs()`
+- Added `getRunningJobs()` method using the already-injected `JobExplorer`
+- Calls `jobExplorer.findRunningJobExecutions("transactionProcessingJob")` — queries
+  `BATCH_JOB_EXECUTION WHERE STATUS='STARTED'`
+- Returns `runningJobCount` and a list of `{jobExecutionId, fileName, startTime, elapsedSeconds, status}`
 
-## Architecture Changes
+#### `BatchJobManagementController.java` — `GET /api/jobs/running`
+- Added `GET /api/jobs/running` endpoint delegating to `jobManagementService.getRunningJobs()`
+- Returns `{runningJobCount: 0, runningJobs: []}` when the batch is fully done
 
-### Old Architecture:
+#### `BatchJobStatsService.java` — `runningPartitions` + `IN_PROGRESS` status
+- Injected `JobExplorer` via `@RequiredArgsConstructor`
+- `getStatsByFileName()` now counts running executions filtered by `fileName` job parameter
+- `overallStatus` updated: `IN_PROGRESS` is emitted when `runningPartitions > 0`, taking
+  priority over terminal-only statuses
+- `FileStatsResponse` inner class gains `runningPartitions` field
+
+#### `BatchJobStatsController.java` — `runningPartitions` in response
+- `GET /api/stats/file/{fileName}` response map includes `runningPartitions`
+
+### Behaviour After Change
+
+| Support question | Before | After |
+|---|---|---|
+| Is the batch still running? | No answer from this service | `GET /api/jobs/running` → `runningJobCount > 0` or `0` |
+| How many partitions are active? | Invisible | `runningPartitions` in file stats response |
+| What's the overall status mid-run? | Only terminal statuses | `overallStatus: IN_PROGRESS` while partitions are active |
+
+### Known Limitations
+- `partitionCount` in the file stats response reflects only terminal partitions (rows in
+  `BATCH_JOB_STATS`). `partitionCount + runningPartitions` = total partitions seen so far.
+- Partitions not yet delivered by Kafka will appear in neither count.
+
+---
+
+## Session 3 — 2026-03-04: Data Loss Fix + DLT
+
+### Problem
+Two data-loss scenarios were identified and fixed:
+
+1. **Silent data loss on job failure**: `asyncJobLauncher` dispatched the batch job to a thread pool and returned immediately. `PartitionConsumerService` ACKed the Kafka message right after job launch — before the job finished. If the job then failed asynchronously, the message was already ACKed and lost.
+
+2. **Infinite Kafka redelivery**: When the old non-ACK-on-failure behaviour was in place, a message that always threw the same exception (malformed payload, DB permanently down) would be redelivered indefinitely.
+
+### Changes
+
+#### `BatchJobLauncherConfig.java` — Sync launcher
+- **Removed** `batchTaskExecutor` (`ThreadPoolTaskExecutor`) and `asyncJobLauncher`
+- **Added** `syncJobLauncher` using `SyncTaskExecutor` — `run()` executes the job on the calling (Kafka listener) thread and blocks until the job reaches a terminal state
+
+#### `BatchJobService.java` — Exit status check
+- Renamed injected bean from `asyncJobLauncher` → `syncJobLauncher`
+- Removed `synchronized (jobLaunchLock)` block — no longer needed since each listener thread runs its own job sequentially; `ISOLATION_READ_COMMITTED` handles concurrent metadata inserts
+- After `syncJobLauncher.run()` returns, checks `ExitStatus`: throws `RuntimeException` if not `COMPLETED` (covers `FAILED`, `STOPPED`, `UNKNOWN`)
+- Fixed import: `JobInstanceAlreadyCompleteException` moved from `org.springframework.batch.core.launch` to `org.springframework.batch.core.repository` in Spring Batch 5
+
+#### `KafkaConsumerConfig.java` — DefaultErrorHandler + DLT
+- Added `@Value` injection for `kafka.consumer.retry-attempts` and `kafka.consumer.retry-backoff-ms`
+- Added `dltProducerFactory()` bean — `ByteArraySerializer` for both key and value
+- Added `dltKafkaTemplate()` bean wrapping the DLT producer factory
+- Replaced bare `new DefaultErrorHandler()` with `new DefaultErrorHandler(DeadLetterPublishingRecoverer, FixedBackOff(retryBackoffMs, retryAttempts))`
+
+#### `PartitionConsumerService.java` — Rethrow + DLT listener
+- Catch block now **rethrows** the exception so `DefaultErrorHandler` in the listener container manages retries and DLT routing
+- Added `consumeDeadLetter()` `@KafkaListener` on `${kafka.topic.partition}.DLT`, consumer group `${kafka.consumer.group-id}-dlt`, payload `byte[]`
+
+#### `application.yml` — DLT retry config
+- Added `kafka.consumer.retry-attempts: 3`
+- Added `kafka.consumer.retry-backoff-ms: 5000`
+
+### Behaviour After Fix
+
+| Scenario | Before | After |
+|---|---|---|
+| Job COMPLETED | ACK fired ~0ms after job launch | ACK fired after confirmed COMPLETED |
+| Job FAILED (async) | ACK already sent — data lost | Exception thrown → DLT after retries |
+| Permanently failing message | Infinite redelivery | 4 total attempts → DLT → logged |
+| Transient failure (recovers on retry 2) | Would loop until manually fixed | Retried in-memory, succeeds, ACKed |
+| Kafka redelivery of completed partition | `JobInstanceAlreadyCompleteException` caught; ACKed | Unchanged |
+
+---
+
+## Session 2 — 2026-03-04: Code Review Fixes (25 issues)
+
+All 25 issues from the code review in `GITHUB_ISSUES.md` were implemented (except #5 hardcoded credentials, deferred to infrastructure).
+
+### Key changes
+
+#### `PartitionConsumerService.java`
+- ACK moved to `try` block only — failures do NOT ACK; Kafka redelivers
+
+#### `BatchJobService.java`
+- `uniqueJobId` changed to SHA-256(`bucketName|key|startByte|endByte`) — deterministic, prevents duplicate processing on Kafka redelivery
+- Catches `JobInstanceAlreadyCompleteException`, returns normally so Kafka ACKs
+
+#### `TransactionItemProcessor.java`
+- `parseBigDecimal()` now throws `IllegalArgumentException` for non-empty invalid values (previously silently defaulted to `BigDecimal.ZERO`)
+- Uses constructor injection (`@RequiredArgsConstructor` + `final CsvProperties`)
+
+#### `BatchConfiguration.java`
+- Skip narrowed from `Exception.class` to `IllegalArgumentException` and `ItemStreamException` only
+
+#### `BatchJobStatsListener.java`
+- Uses `ConcurrentHashMap<Long, Long> preJobErrorCounts` for per-job Oracle error delta (was global count)
+
+#### `S3CsvItemReader.java`
+- Removed `isHeaderRow()` content-detection logic; uses `csvProperties.isSkipHeader()` unconditionally
+
+#### `GlobalExceptionHandler.java` (new)
+- `@RestControllerAdvice` at `controller/GlobalExceptionHandler.java`
+
+---
+
+## Session 1 — Initial Implementation
+
+### Architecture (new, replacing direct processing)
+
+**Old**:
 ```
-Kafka → PartitionConsumerService → TransactionProcessingService → JPA Repository → Database
+Kafka → PartitionConsumerService → TransactionProcessingService → JPA Repository → Oracle
 ```
 
-### New Architecture:
+**New**:
 ```
 Kafka → PartitionConsumerService → BatchJobService → Spring Batch Job
-                                                      ├─ S3CsvItemReader
-                                                      ├─ TransactionItemProcessor  
-                                                      └─ TransactionItemWriter (JdbcTemplate) → Database
+                                                      ├── S3CsvItemReader
+                                                      ├── TransactionItemProcessor
+                                                      └── TransactionItemWriter (JdbcTemplate) → Oracle
 ```
 
-## Key Technology Changes
+### Removed Components
+- `TransactionProcessingService.java` — replaced by Spring Batch
+- `TransactionRepository.java` — replaced by `JdbcTemplate`
+- `PartitionDataTasklet.java` — dead code removed
+- JPA/Hibernate — all `@Entity` annotations and Hibernate config removed
+
+### New Components
+- `BatchConfiguration.java` — job, step, chunk size (200), retry/skip policy
+- `S3CsvItemReader.java` — byte-range S3 streaming with OpenCSV
+- `TransactionItemProcessor.java` — CSV row → `Transaction` validation + transformation
+- `TransactionItemWriter.java` — `JdbcTemplate.batchUpdate()` with Oracle `LOG ERRORS`
+- `BatchJobStatsListener.java` — job execution metrics persisted to `BATCH_JOB_STATS`
+- `TransactionSkipListener.java` — logs skipped record details
+- `BatchJobLauncherConfig.java` — job launcher configuration
+- `GlobalExceptionHandler.java` — `@RestControllerAdvice` for REST controllers
+
+### Technology Changes
 
 | Component | Before | After |
-|-----------|--------|-------|
-| Data Access | JPA/Hibernate | JdbcTemplate |
-| Processing | Manual loops | Spring Batch chunks |
-| Error Handling | Try-catch with nulls | Skip mechanism with listener |
-| Chunk Size | 50 records | 200 records |
-| Transaction Entity | @Entity with annotations | Plain POJO |
-| Commit Strategy | saveAll() | Batch PreparedStatement |
-
-## Performance Improvements
-
-1. **Batch Inserts**: 2-3x faster with JdbcTemplate
-2. **Larger Chunks**: 200 records per commit (was 50)
-3. **No ORM Overhead**: Direct SQL execution
-4. **Memory Efficient**: Streaming CSV processing
-5. **Skip Tracking**: Better error monitoring without performance hit
-
-## Configuration Changes
-
-### Removed from application.yml:
-- `spring.jpa.hibernate.*`
-- `spring.jpa.properties.hibernate.*`
-- `spring.jpa.show-sql`
-- `logging.level.org.hibernate.*`
-
-### Changed in application.yml:
-- `spring.batch.jdbc.initialize-schema: never` (was `always`)
-
-## Documentation Files Requiring Updates
-
-1. ✅ **API_DOCUMENTATION.md** - Updated
-2. ✅ **ARCHITECTURE.md** - Updated
-3. ⏳ **SPRING_BATCH_INTEGRATION.md** - Needs update for JdbcTemplate
-4. ⏳ **PROJECT_OVERVIEW.md** - Needs tech stack update
-5. ⏳ **SETUP_GUIDE.md** - May need dependency updates
-6. ⏳ **TROUBLESHOOTING.md** - Update error scenarios
-7. ⏳ **MONITORING.md** - Update metrics/logging info
-8. ⏳ **CSV_CONFIGURATION_GUIDE.md** - Should be fine as-is
-9. ⏳ **README.md** - Main project readme needs update
-
-## Code References to Update in Docs
-
-Search for and update:
-- ❌ `TransactionProcessingService` → `BatchJobService` and Spring Batch components
-- ❌ `TransactionRepository` → `JdbcTemplate` and `TransactionItemWriter`
-- ❌ `JPA` / `Hibernate` → `JdbcTemplate` / `Spring Batch`
-- ❌ `@Entity` / `@Table` → `POJO`
-- ❌ `saveAll()` → `jdbcTemplate.batchUpdate()`
-- ❌ Chunk size `50` → `200`
-- ✅ `PartitionConsumerService` - Still valid
-- ✅ `BatchJobService` - Still valid
-- ✅ Spring Batch components - Still valid
+|---|---|---|
+| Data access | JPA/Hibernate | JdbcTemplate |
+| Processing | Manual loops | Spring Batch chunks (200 records) |
+| Error handling | try-catch with nulls | Skip mechanism with listener |
+| Transaction entity | `@Entity` | Plain POJO |
+| Commit strategy | `saveAll()` | Batch `PreparedStatement` |
+| Insert error handling | Chunk rollback | Oracle `LOG ERRORS` to `ERR$_TRANSACTION` |

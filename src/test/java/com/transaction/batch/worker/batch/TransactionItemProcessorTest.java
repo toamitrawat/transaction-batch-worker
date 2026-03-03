@@ -1,5 +1,6 @@
 package com.transaction.batch.worker.batch;
 
+import com.transaction.batch.worker.config.CsvProperties;
 import com.transaction.batch.worker.model.Transaction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -15,12 +16,13 @@ public class TransactionItemProcessorTest {
 
     @BeforeEach
     void setUp() {
-        processor = new TransactionItemProcessor();
+        CsvProperties csvProperties = new CsvProperties();
+        // default expectedFieldCount = 8, skipHeader = true, delimiter = "#"
+        processor = new TransactionItemProcessor(csvProperties);
     }
 
     @Test
     void testProcessValidRecord() throws Exception {
-        // Given - Sample record with # delimiter format
         String[] record = {
             "673440",           // customerId
             "245894",           // trans_num
@@ -32,10 +34,8 @@ public class TransactionItemProcessorTest {
             "70945.54"          // balance
         };
 
-        // When
         Transaction result = processor.process(record);
 
-        // Then
         assertNotNull(result);
         assertEquals("673440", result.getCustomerId());
         assertEquals("245894", result.getTransNum());
@@ -49,7 +49,6 @@ public class TransactionItemProcessorTest {
 
     @Test
     void testProcessSecondValidRecord() throws Exception {
-        // Given - Second sample record
         String[] record = {
             "401004",           // customerId
             "747963",           // trans_num
@@ -61,10 +60,8 @@ public class TransactionItemProcessorTest {
             "41002.02"          // balance
         };
 
-        // When
         Transaction result = processor.process(record);
 
-        // Then
         assertNotNull(result);
         assertEquals("401004", result.getCustomerId());
         assertEquals("747963", result.getTransNum());
@@ -77,78 +74,58 @@ public class TransactionItemProcessorTest {
     }
 
     @Test
-    void testProcessIncompleteRecord() throws Exception {
-        // Given - Record with only 5 fields (missing 3)
+    void testProcessIncompleteRecord() {
+        // Record with only 5 fields (missing 3) — processor throws IllegalArgumentException
         String[] record = {"673440", "245894", "MGEIQ3RW9Q", "2021-12-23", "4459.12"};
 
-        // When
-        Transaction result = processor.process(record);
-
-        // Then
-        assertNull(result); // Should be skipped
+        assertThrows(IllegalArgumentException.class, () -> processor.process(record));
     }
 
     @Test
-    void testProcessInvalidDate() throws Exception {
-        // Given - Record with invalid date
+    void testProcessInvalidDate() {
+        // Record with an invalid date — processor throws IllegalArgumentException
         String[] record = {
-            "673440", "245894", "MGEIQ3RW9Q", "2021-13-45", // Invalid date
+            "673440", "245894", "MGEIQ3RW9Q", "2021-13-45",
             "4459.12", "3011.44", "CREDIT", "70945.54"
         };
 
-        // When
-        Transaction result = processor.process(record);
-
-        // Then
-        assertNull(result); // Should be skipped due to invalid date
+        assertThrows(IllegalArgumentException.class, () -> processor.process(record));
     }
 
     @Test
     void testProcessEmptyAmounts() throws Exception {
-        // Given - Record with empty amount fields
+        // Empty amount fields are allowed (optional) and default to ZERO
         String[] record = {
             "673440", "245894", "MGEIQ3RW9Q", "2021-12-23",
-            "", "", "CREDIT", "70945.54" // Empty withdrawal and deposit amounts
+            "", "", "CREDIT", "70945.54"
         };
 
-        // When
         Transaction result = processor.process(record);
 
-        // Then
         assertNotNull(result);
         assertEquals(BigDecimal.ZERO, result.getWithdrawalAmount());
         assertEquals(BigDecimal.ZERO, result.getDepositAmount());
     }
 
     @Test
-    void testProcessInvalidAmounts() throws Exception {
-        // Given - Record with invalid numeric amounts
+    void testProcessInvalidAmounts() {
+        // Non-empty, non-numeric amounts must throw so Spring Batch skip fires (Fix #4)
         String[] record = {
             "673440", "245894", "MGEIQ3RW9Q", "2021-12-23",
             "invalid", "also_invalid", "CREDIT", "70945.54"
         };
 
-        // When
-        Transaction result = processor.process(record);
-
-        // Then
-        assertNotNull(result);
-        assertEquals(BigDecimal.ZERO, result.getWithdrawalAmount()); // Defaulted to zero
-        assertEquals(BigDecimal.ZERO, result.getDepositAmount());    // Defaulted to zero
+        assertThrows(IllegalArgumentException.class, () -> processor.process(record));
     }
 
     @Test
-    void testProcessHeaderRow() throws Exception {
-        // Given - Header row
+    void testProcessHeaderRow() {
+        // Header row has an invalid date field — throws IllegalArgumentException
         String[] headerRecord = {
             "customerId", "trans_num", "transaction_id", "transaction_date",
             "withdrawal_amount", "deposit_amount", "transaction_type", "balance"
         };
 
-        // When
-        Transaction result = processor.process(headerRecord);
-
-        // Then
-        assertNull(result); // Should be skipped due to invalid date format
+        assertThrows(IllegalArgumentException.class, () -> processor.process(headerRecord));
     }
 }

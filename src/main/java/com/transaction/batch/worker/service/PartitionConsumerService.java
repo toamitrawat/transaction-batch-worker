@@ -24,9 +24,9 @@ public class PartitionConsumerService {
             @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
             @Header(KafkaHeaders.OFFSET) long offset,
             Acknowledgment acknowledgment) {
-        
+
         try {
-            log.info("Received partition data: partition={}, bytes={}-{}, file=s3://{}/{}", 
+            log.info("Received partition data: partition={}, bytes={}-{}, file=s3://{}/{}",
                     partitionData.getPartitionNumber(),
                     partitionData.getStartByte(),
                     partitionData.getEndByte(),
@@ -35,29 +35,37 @@ public class PartitionConsumerService {
 
             // Process the partition data using Spring Batch
             batchJobService.processPartitionWithBatch(partitionData);
-            
-            log.info("Successfully processed partition {} for file {} using Spring Batch", 
+
+            log.info("Successfully processed partition {} for file {} using Spring Batch",
                     partitionData.getPartitionNumber(), partitionData.getKey());
-                    
+
+            // ACK only on success — Kafka will redeliver on failure
+            acknowledgment.acknowledge();
+            log.info("Acknowledged Kafka message for partition {}", partitionData.getPartitionNumber());
+
         } catch (Exception e) {
-            log.error("Failed to process partition {} for file s3://{}/{}: {}", 
+            log.error("Failed to process partition {} for file s3://{}/{}: {}",
                     partitionData.getPartitionNumber(),
                     partitionData.getBucketName(),
                     partitionData.getKey(),
                     e.getMessage(), e);
-            
-            // For data-related failures (not infrastructure), acknowledge anyway
-            // Oracle error table will have the bad records
-            // The job failure is logged for manual intervention
-            log.error("Acknowledging failed partition {} to prevent infinite retries. " +
-                     "Check ERR$_TRANSACTION table for rejected records and batch logs for job failure details.",
-                     partitionData.getPartitionNumber());
-        } finally {
-            // Always acknowledge to prevent blocking the consumer
-            // Bad records are in Oracle error table
-            // Failed jobs can be manually investigated and restarted if needed
-            acknowledgment.acknowledge();
-            log.info("Acknowledged Kafka message for partition {}", partitionData.getPartitionNumber());
+            // Rethrow — DefaultErrorHandler will retry up to retryAttempts times,
+            // then publish to DLT and seek past this offset (prevents infinite redelivery).
+            throw e;
         }
+    }
+
+    @KafkaListener(
+        topics = "${kafka.topic.partition}.DLT",
+        groupId = "${kafka.consumer.group-id}-dlt"
+    )
+    public void consumeDeadLetter(
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset,
+            @Payload(required = false) byte[] payload) {
+        log.error("DEAD LETTER: partition message permanently failed after max retries. " +
+                  "topic={}, partition={}, offset={}, payloadBytes={}",
+                  topic, partition, offset, payload != null ? payload.length : 0);
     }
 }
